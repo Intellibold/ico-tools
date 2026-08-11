@@ -1,0 +1,5 @@
+.DS_Store
+*_billing_*
+scripts/*/*.csv
+*_export_*
+*__pycache__*

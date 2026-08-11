@@ -1,0 +1,26 @@
+Intellibold Billing Extraction Tools
+Copyright 2026 Intellibold. All rights reserved.
+
+This product includes software developed by Intellibold.
+
+Licensed under the Apache License, Version 2.0. You may not use this file except in compliance with the License. You may obtain a copy of the License at:
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+Project notice:
+
+This repository contains utilities, scripts, sample queries, and documentation designed to assist with extraction of cloud billing, usage, pricing, invoice, discount, commitment, reservation, and related cost management data. The tools are intended to be executed by customers in environments controlled by the customer.
+
+Customer data notice:
+
+These tools may generate output files containing sensitive billing, usage, pricing, invoice, discount, commitment, account, subscription, project, tenant, payer, linked account, or resource data. Customers are responsible for protecting generated files and for ensuring that any sharing of those files complies with their internal policies, cloud provider agreements, and applicable laws.
+
+Trademark notice:
+
+The name Intellibold and related logos, product names, service names, and marks are trademarks or trade names of Intellibold or its affiliates. No trademark license is granted by the Apache License 2.0.
+
+Third-party notices:
+
+This project may depend on third-party libraries, cloud provider SDKs, cloud provider CLIs, documentation samples, or APIs. Such components remain subject to their own license terms. See THIRD_PARTY_NOTICES.md where applicable.

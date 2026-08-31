@@ -201,6 +201,7 @@ FIELDNAMES = [
     "InvoiceSectionId", "InvoiceSectionName", "InvoiceId",
     "CostCenter", "AccountName", "AccountOwnerId",
     "BillingPeriodStartDate", "BillingPeriodEndDate",
+    "ServicePeriodStartDate", "ServicePeriodEndDate",
     "IsAzureCreditEligible", "PublisherType", "PublisherName",
     "ConsumedService", "ServiceFamily",
     "AdditionalInfo", "ServiceInfo1", "ServiceInfo2",
@@ -236,6 +237,13 @@ def _first(d, *keys):
         if v is not None and v != "":
             return v
     return ""
+
+
+def _date10(v):
+    """First 10 chars of a date value; the API's unset marker (DateTime.MinValue,
+    "0001-01-01…") becomes an empty field instead of a garbage date."""
+    s = str(v)[:10]
+    return "" if s.startswith("0001-01-01") else s
 
 
 def build_row(item):
@@ -312,8 +320,14 @@ def build_row(item):
         "CostCenter":         _first(p, "costCenter"),
         "AccountName":        _first(p, "accountName"),
         "AccountOwnerId":     _first(p, "accountOwnerId"),
-        "BillingPeriodStartDate": str(_first(p, "billingPeriodStartDate"))[:10],
-        "BillingPeriodEndDate":   str(_first(p, "billingPeriodEndDate"))[:10],
+        # modern rows at subscription scope often carry DateTime.MinValue in
+        # billingPeriod* — the real period lives in servicePeriod* (fallback)
+        "BillingPeriodStartDate": _date10(_first(p, "billingPeriodStartDate"))
+                                  or _date10(_first(p, "servicePeriodStartDate")),
+        "BillingPeriodEndDate":   _date10(_first(p, "billingPeriodEndDate"))
+                                  or _date10(_first(p, "servicePeriodEndDate")),
+        "ServicePeriodStartDate": _date10(_first(p, "servicePeriodStartDate")),
+        "ServicePeriodEndDate":   _date10(_first(p, "servicePeriodEndDate")),
         "IsAzureCreditEligible": _first(p, "isAzureCreditEligible"),
         "PublisherType":      _first(p, "publisherType"),
         "PublisherName":      _first(p, "publisherName"),

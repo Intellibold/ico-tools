@@ -149,6 +149,33 @@ class AzureHierarchicalScopeTest(unittest.TestCase):
         self.assertIn("WARN", out)
         self.assertIn("outside this run", out)
         self.assertIn(BP_SECOND_ID, out)
+        self.assertIn(SUB_3_ID, out)
+
+    def test_m365_zero_sub_parent_does_not_outrank_payg_subscription_interactively(self) -> None:
+        backend = FakeAzureBackend(
+            subscriptions=[{"id": SUB_3_ID, "name": "Standalone PAYG Sub", "state": "Enabled"}],
+            billing_profiles={
+                BA_MCA_ID: [
+                    {
+                        "id": f"/providers/Microsoft.Billing/billingAccounts/{BA_MCA_ID}/billingProfiles/{BP_AZURE_ID}",
+                        "name": BP_AZURE_ID,
+                        "properties": {"displayName": "M365 Only Profile", "currency": "USD"},
+                    }
+                ]
+            },
+            billing_subscriptions={BA_MCA_ID: []},
+            subscription_quotas={SUB_3_ID: "PayAsYouGo_2014-09-01"},
+            invoices={BP_AZURE_ID: []},
+        )
+        # Accept default [1], then decline disclaimer ("no")
+        rt = backend.make_runtime(tty=True, prompt_responses=["", "no"])
+        rc, out, _ = run_azure_main(
+            ["--dest", DEST_URI, "--months", "1", "--skip-acl-review"],
+            rt,
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn("[1] Subscription 'Standalone PAYG Sub'", out)
+        self.assertIn(f"Target scope : /subscriptions/{SUB_3_ID}", out)
 
     def test_collapsed_single_subscription_fallback_allows_selecting_individual_sub(self) -> None:
         backend = self._multi_scope_backend()
@@ -455,16 +482,11 @@ class AzureCheckpointingAndInterruptTest(unittest.TestCase):
         self.assertIn(f"--resume {DEST_URI}/{run_id}", combined)
 
     def test_keyboard_interrupt_in_direct_mode_exits_130_without_resume_cmd(self) -> None:
-        backend = FakeAzureBackend()
-        orig_http = backend.handle_http
+        def interrupt_direct(*_args, **_kwargs):
+            raise KeyboardInterrupt()
 
-        def interrupt_direct(method: str, url: str, **kwargs):
-            if "generateCostDetailsReport" in url:
-                raise KeyboardInterrupt()
-            return orig_http(method, url, **kwargs)
-
+        backend = FakeAzureBackend(direct_http_handler=interrupt_direct)
         rt = backend.make_runtime(tty=False)
-        rt._http_handler = interrupt_direct  # type: ignore[attr-defined]
         with tempfile.TemporaryDirectory() as tmpdir:
             rc, out, err = run_azure_main(
                 [

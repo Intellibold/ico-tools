@@ -226,6 +226,7 @@ class RunContext:
         self.non_interactive = non_interactive
         self.live_tty = bool(runtime.is_tty() and not non_interactive)
         self._live_active = False
+        self._last_progress_hb = -1e9
         self.log_lines: List[str] = []
         self._arm_token: Optional[str] = None
 
@@ -243,6 +244,15 @@ class RunContext:
             sys.stdout.write(f"\r\033[K{msg}")
             sys.stdout.flush()
             self._live_active = True
+
+    def progress_tick(self, msg: str, interval_seconds: float = 15.0) -> None:
+        if self.live_tty:
+            self.status(f"  ... {msg}")
+            return
+        now = self.rt.now()
+        if now - self._last_progress_hb >= interval_seconds:
+            self._last_progress_hb = now
+            self.heartbeat(msg)
 
     def log_only(self, msg: str) -> None:
         ts = self.rt.utc_now().strftime("%H:%M:%S")
@@ -1778,7 +1788,7 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
     sub_by_id = {s["id"]: s for s in enabled_subs}
 
     candidates: List[Dict[str, Any]] = []
-    ctx.status("  ... Discovering Azure Billing Accounts & Profiles...")
+    ctx.progress_tick("Discovering Azure Billing Accounts & Profiles...")
     bas, ba_err = ctx.az_rest_paged(
         f"{ARM_BASE}/providers/Microsoft.Billing/billingAccounts?api-version={BILLING_API_VERSION}"
     )
@@ -1790,7 +1800,7 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
         agreement = props.get("agreementType", "Unknown")
         acct_type = props.get("accountType", "")
         display = props.get("displayName") or ba_name
-        ctx.status(f"  ... Inspecting Billing Account [{ba_idx}/{len(bas)}]: {display}")
+        ctx.progress_tick(f"Inspecting Billing Account [{ba_idx}/{len(bas)}]: {display}")
 
         bsubs, _ = ctx.az_rest_paged(f"{ARM_BASE}{ba_id}/billingSubscriptions?api-version={BILLING_API_VERSION}")
         bp_subs: Dict[str, List[str]] = {}
@@ -1915,7 +1925,7 @@ def discover_azure_topology(ctx: RunContext, window: Mapping[str, Any]) -> Dict[
     for sub_idx, s in enumerate(enabled_subs, 1):
         sid = s["id"]
         sname = s.get("name", sid)
-        ctx.status(f"  ... Inspecting enabled subscriptions [{sub_idx}/{total_subs}]: {sname}")
+        ctx.progress_tick(f"Inspecting enabled subscriptions [{sub_idx}/{total_subs}]: {sname}")
         sub_detail, _ = ctx.az_rest("GET", f"{ARM_BASE}/subscriptions/{sid}?api-version=2022-12-01")
         quota = ((sub_detail or {}).get("subscriptionPolicies") or {}).get("quotaId", "")
         is_csp_sub = "CSP" in quota.upper()
@@ -1994,16 +2004,20 @@ def _warn_uncovered_azure_scopes(
         f"  [WARN] Single-scope run: {' and '.join(parts)} remain outside this run "
         "(v2 isolates one billing scope per manifest.json for invoice and currency integrity)."
     )
+    other_bp_sub_ids = {
+        sid for bp in other_azure_bps for sid in (bp.get("linked_azure_subscriptions") or [])
+    }
+    standalone_uncovered = [sid for sid in uncovered_subs if sid not in other_bp_sub_ids]
     for bp in other_azure_bps[:3]:
         ctx.log(
             f"         Additional Billing Profile: {bp['label']} "
             f"(covers {len(bp['linked_azure_subscriptions'])} of {len(all_enabled_ids)} enabled subscriptions)"
         )
         ctx.log(f"           -> Run separately with: --scope {bp['scope']}")
-    if uncovered_subs and not other_azure_bps:
+    if standalone_uncovered:
         ctx.log(
-            "         To include remaining PAYG/other subscription(s), run a second extraction "
-            f"with --scope /subscriptions/{uncovered_subs[0]} (or their parent Billing Account/Profile)."
+            f"         Additional standalone/PAYG subscription(s): {len(standalone_uncovered)} outside any listed Billing Profile; "
+            f"run separately with --scope /subscriptions/{standalone_uncovered[0]}."
         )
 
 
@@ -2059,12 +2073,24 @@ def select_scope(ctx: RunContext, opts: Mapping[str, Any], topo: Mapping[str, An
     ctx.log(f"\nDiscovered Azure billing scopes (total enabled subscriptions visible: {total_enabled}):")
 
     menu_choices: List[Optional[Dict[str, Any]]] = []
-    if parent_cands:
-        # Group parent Billing Accounts and their child Billing Profiles hierarchically,
-        # preserving ranked order so the top-ranked recommended scope is [1].
+    has_azure_parent = any(c.get("linked_azure_subscriptions") for c in parent_cands)
+
+    def _add_menu_entry(cand: Dict[str, Any], indent: str, include_invoices: bool = False) -> None:
+        menu_choices.append(cand)
+        idx = len(menu_choices)
+        cov_str = f"covers {len(cand['linked_azure_subscriptions'])} of {total_enabled} enabled subscriptions"
+        inv_str = (
+            f", {cand['invoice_count']} invoices ({cand['invoice_min']}..{cand['invoice_max']})"
+            if (include_invoices and cand.get("invoice_count"))
+            else ""
+        )
+        rec = " [recommended]" if idx == 1 else ""
+        ctx.log(f"{indent}[{idx}] {cand['label']} — {cov_str}{inv_str}{rec}")
+
+    def _render_parent_groups(groups_source: List[Dict[str, Any]]) -> None:
         ba_order: List[str] = []
         ba_groups: Dict[str, List[Dict[str, Any]]] = {}
-        for c in parent_cands:
+        for c in groups_source:
             ba_key = c.get("billing_account_id") or c["scope"]
             if ba_key not in ba_groups:
                 ba_order.append(ba_key)
@@ -2084,25 +2110,15 @@ def select_scope(ctx: RunContext, opts: Mapping[str, Any], topo: Mapping[str, An
                     f"covers {ba_cov} of {total_enabled} enabled subscriptions)"
                 )
                 for c in bps + bas:
-                    menu_choices.append(c)
-                    idx = len(menu_choices)
-                    cov_str = f"covers {len(c['linked_azure_subscriptions'])} of {total_enabled} enabled subscriptions"
-                    inv_str = (
-                        f", {c['invoice_count']} invoices ({c['invoice_min']}..{c['invoice_max']})"
-                        if c.get("invoice_count")
-                        else ""
-                    )
-                    rec = " [recommended]" if idx == 1 else ""
-                    ctx.log(f"    [{idx}] {c['label']} — {cov_str}{inv_str}{rec}")
+                    _add_menu_entry(c, "    ", include_invoices=True)
             else:
                 for c in bas:
-                    menu_choices.append(c)
-                    idx = len(menu_choices)
-                    cov_str = f"covers {len(c['linked_azure_subscriptions'])} of {total_enabled} enabled subscriptions"
-                    rec = " [recommended]" if idx == 1 else ""
-                    ctx.log(f"  [{idx}] {c['label']} — {cov_str}{rec}")
+                    _add_menu_entry(c, "  ")
 
-        fallback_idx: Optional[int] = None
+    if parent_cands and has_azure_parent:
+        # Group parent Billing Accounts and child Billing Profiles hierarchically,
+        # preserving ranked order so the top-ranked recommended scope is [1].
+        _render_parent_groups(parent_cands)
         if sub_cands:
             menu_choices.append(None)  # sentinel for single-subscription fallback
             fallback_idx = len(menu_choices)
@@ -2112,13 +2128,14 @@ def select_scope(ctx: RunContext, opts: Mapping[str, Any], topo: Mapping[str, An
                 f"({len(sub_cands)} enabled subscription(s) available)"
             )
     else:
-        fallback_idx = None
+        # Either no parent Billing Accounts exist, or all parent Billing Accounts own 0 Azure
+        # subscriptions (e.g., M365-only MCA + standalone PAYG subscriptions): list enabled
+        # subscriptions first to match ranked recommendation cands[0].
         for c in sub_cands:
-            menu_choices.append(c)
-            idx = len(menu_choices)
-            cov_str = f"covers {len(c['linked_azure_subscriptions'])} of {total_enabled} enabled subscriptions"
-            rec = " [recommended]" if idx == 1 else ""
-            ctx.log(f"  [{idx}] {c['label']} — {cov_str}{rec}")
+            _add_menu_entry(c, "  ")
+        if parent_cands:
+            ctx.log("  Other Billing Accounts (0 linked Azure subscriptions):")
+            _render_parent_groups(parent_cands)
 
     selected: Dict[str, Any]
     while True:
@@ -2218,6 +2235,7 @@ def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[
     started_at = ctx.utc_iso()
 
     early_checkpoint: Optional[Dict[str, Any]] = None
+    early_checkpoint_attempted = False
     resumed_checkpoint_loaded = False
     restored_config_note = ""
     if opts["resume"]:
@@ -2235,6 +2253,7 @@ def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[
         try:
             resume_dest = parse_dest_uri(opts["dest"])
             resume_prefix = f"{resume_dest['prefix']}/{opts['run_id']}".lstrip("/")
+            early_checkpoint_attempted = True
             raw_cp, cp_err = blob_download_bytes(ctx, resume_dest, f"{resume_prefix}/checkpoint.json")
             if raw_cp and not cp_err:
                 loaded_cp = json.loads(raw_cp.decode("utf-8"))
@@ -2263,7 +2282,7 @@ def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[
                             f"customer={opts['customer_id']}, price_sheet={opts['price_sheet_months']})."
                         )
         except Exception as exc:
-            ctx.debug(f"Could not preload remote checkpoint.json: {exc}")
+            ctx.log(f"  [WARN] Could not parse remote checkpoint.json ({exc}); starting fresh.")
 
     run_id = opts["run_id"] or f"run-{ctx.rt.utc_now().strftime('%Y%m%dT%H%M%SZ')}"
     window = resolve_window(opts, ctx.rt.utc_now().date())
@@ -2370,7 +2389,7 @@ def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[
             else:
                 ctx.log(f"  BYO --dest   : OK ({dest_ctx['uri']}, region={dest_ctx['location']}, auth={dest_ctx['auth_mode']})")
                 for w in dest_ctx["warnings"]:
-                    ctx.log(f"  WARNING: Storage: {w}")
+                    ctx.log(f"  [WARN] Storage: {w}")
     else:
         if window["months"] > DIRECT_MAX_MONTHS:
             ctx.log(
@@ -2544,11 +2563,16 @@ def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[
     if effective_mode == "storage" and opts["resume"] and dest_ctx is not None:
         if early_checkpoint is not None:
             checkpoint = early_checkpoint
-        else:
+        elif not early_checkpoint_attempted:
             raw_cp, cp_err = blob_download_bytes(ctx, dest_ctx, checkpoint_blob)
             if raw_cp and not cp_err:
-                checkpoint = json.loads(raw_cp.decode("utf-8"))
-                resumed_checkpoint_loaded = True
+                try:
+                    loaded_cp = json.loads(raw_cp.decode("utf-8"))
+                    if isinstance(loaded_cp, dict):
+                        checkpoint = loaded_cp
+                        resumed_checkpoint_loaded = True
+                except (ValueError, UnicodeDecodeError) as exc:
+                    ctx.log(f"  [WARN] Could not parse remote checkpoint.json ({exc}); starting fresh.")
         checkpoint.setdefault("completed", {})
         checkpoint.setdefault("queued", {})
         checkpoint.setdefault("exports", {})
@@ -2816,8 +2840,6 @@ def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[
                 f"\n  Wave {wave_idx}/{len(waves)} ({wave_months[0]} .. {wave_months[-1]}, "
                 f"{wave_total_units} export unit(s)):"
             )
-            wave_queued_count = 0
-            wave_trigger_failed = 0
             for spec in active_specs:
                 ds_name = spec["name"]
                 exp_name = spec["_exp_name"]
@@ -2834,7 +2856,6 @@ def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[
                         )
                         continue
                     if ym in cp_q:
-                        wave_queued_count += 1
                         ctx.log_only(f"skip trigger {ds_name} [{ym}]: already queued in checkpoint.json (will poll)")
                         continue
                     ctx.status(
@@ -2844,11 +2865,9 @@ def _run_collector(argv: Sequence[str], runtime: Any, interrupt_state: Optional[
                     trig = trigger_export_month(ctx, scope_ctx["scope"], exp_name, ym, window["today_utc"])
                     if trig["ok"]:
                         cp_q[ym] = trig
-                        wave_queued_count += 1
                         ctx.log_only(f"queued {ds_name} [{ym}]")
                     else:
                         # Never checkpoint failed triggers in completed so --resume retries them
-                        wave_trigger_failed += 1
                         ctx.milestone(
                             completed_units,
                             total_active_units,

@@ -575,6 +575,7 @@ class _AwsCollector:
         self.non_interactive: bool = bool(opts.get("non_interactive"))
         self.live_tty: bool = bool(runtime.is_tty() and not self.non_interactive)
         self._live_active: bool = False
+        self._last_progress_hb: float = -1e9
         self._log_lock = threading.Lock()
         self.log_lines: List[str] = []
         self.interrupt_state = interrupt_state
@@ -585,6 +586,11 @@ class _AwsCollector:
             sys.stdout.flush()
             self._live_active = False
 
+    def _status_unlocked(self, msg: str) -> None:
+        sys.stdout.write(f"\r\033[K{msg}")
+        sys.stdout.flush()
+        self._live_active = True
+
     def clear_status(self) -> None:
         with self._log_lock:
             self._clear_status_unlocked()
@@ -593,9 +599,24 @@ class _AwsCollector:
         if not self.live_tty:
             return
         with self._log_lock:
-            sys.stdout.write(f"\r\033[K{msg}")
-            sys.stdout.flush()
-            self._live_active = True
+            self._status_unlocked(msg)
+
+    def progress_tick(self, msg: str, interval_seconds: float = 15.0) -> None:
+        if self.live_tty:
+            self.status(f"  ... {msg}")
+            return
+        now = self.rt.now()
+        if now - self._last_progress_hb >= interval_seconds:
+            self._last_progress_hb = now
+            self.heartbeat(msg)
+
+    def debug(self, msg: str) -> None:
+        ts = self.rt.utc_now().strftime("%H:%M:%S")
+        with self._log_lock:
+            self.log_lines.append(f"[{ts}]   [verbose] {msg}")
+            if self.verbose:
+                self._clear_status_unlocked()
+                print(f"  [verbose] {msg}", flush=True)
 
     def log_only(self, msg: str) -> None:
         ts = self.rt.utc_now().strftime("%H:%M:%S")
@@ -635,9 +656,7 @@ class _AwsCollector:
                     self._clear_status_unlocked()
                     print(f"  {entry}", flush=True)
                 else:
-                    sys.stdout.write(f"\r\033[K  {entry}")
-                    sys.stdout.flush()
-                    self._live_active = True
+                    self._status_unlocked(f"  {entry}")
             else:
                 print(f"[{ts}] {entry}", flush=True)
 
@@ -646,9 +665,7 @@ class _AwsCollector:
         with self._log_lock:
             self.log_lines.append(f"[{ts}]   ... {msg}")
             if self.live_tty:
-                sys.stdout.write(f"\r\033[K  ... {msg}")
-                sys.stdout.flush()
-                self._live_active = True
+                self._status_unlocked(f"  ... {msg}")
             else:
                 print(f"[{ts}]   ... {msg}", flush=True)
 
@@ -1438,7 +1455,8 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             target_months = sorted(m for m in period_prefixes if m in wanted)
 
             for m_idx, ym in enumerate(target_months, 1):
-                self.status(f"  ... Inspecting CUR 2.0 partition manifests [{m_idx}/{len(target_months)}] ({ym})...")
+                self.progress_tick(f"Inspecting CUR 2.0 partition manifests [{m_idx}/{len(target_months)}] ({ym})...")
+                self.debug(f"Reading CUR 2.0 manifest prefix s3://{bucket}/{period_prefixes[ym]}")
                 cp = period_prefixes[ym]
                 manifest_key = f"{cp}{name}-Manifest.json"
                 mok, mbytes, merr = self.s3_get_bytes(bucket, manifest_key, region)
@@ -1522,7 +1540,8 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             target_months = sorted(m for m in period_prefixes if m in wanted)
 
             for m_idx, ym in enumerate(target_months, 1):
-                self.status(f"  ... Inspecting Legacy CUR partition manifests [{m_idx}/{len(target_months)}] ({ym})...")
+                self.progress_tick(f"Inspecting Legacy CUR partition manifests [{m_idx}/{len(target_months)}] ({ym})...")
+                self.debug(f"Reading Legacy CUR manifest prefix s3://{bucket}/{period_prefixes[ym]}")
                 cp = period_prefixes[ym]
                 manifest_key = f"{cp}{name}-Manifest.json"
                 mok, mbytes, merr = self.s3_get_bytes(bucket, manifest_key, region)
@@ -1903,7 +1922,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             c_y, c_m = _shift_month(now.year, now.month, -13)
             clamped_start = f"{c_y:04d}-{c_m:02d}-01"
             self.log(
-                f"  WARNING: Cost Explorer Multi-Year Data not enabled ({err.splitlines()[-1][:110]}). "
+                f"  [WARN] Cost Explorer Multi-Year Data not enabled ({err.splitlines()[-1][:110]}). "
                 f"Clamping CE query to {clamped_start}..{end_date}."
             )
             limitations.append(
@@ -2526,7 +2545,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                 key = _join_s3_key(dest_run_prefix, rel_path)
                 ok, _, err = self.s3_put_bytes(dest_ctx["bucket"], key, raw_bytes, content_type, dest_ctx["region"])
                 if not ok:
-                    self.log(f"  WARNING: Failed uploading {rel_path}: {err[:160]}", err=True)
+                    self.log(f"  [WARN] Failed uploading {rel_path}: {err[:160]}", err=True)
                     return None
             elif local_out_dir:
                 abs_p = os.path.join(local_out_dir, rel_path)
@@ -2799,7 +2818,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             self.log(f"  Collecting zero-cost AWS legal Invoice summaries across {window['months']} month(s)...")
             inv_res = self.collect_invoice_summaries(env_ctx["account_id"], window)
             if inv_res["access_denied"]:
-                self.log("    WARNING: invoicing:ListInvoiceSummaries not permitted; omitting control_totals.")
+                self.log("  [WARN] invoicing:ListInvoiceSummaries not permitted; omitting control_totals.")
                 add_limitation(
                     "AWS_INVOICING_API_ACCESS_DENIED",
                     "info",
@@ -2861,7 +2880,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
         if want_ce_usage or want_ce_commit:
             est_min_pages = (2 if want_ce_usage else 0) + (5 if want_ce_commit else 0)
             self.log(
-                f"\n  WARNING: PAID AWS COST EXPLORER API OPT-IN: $0.01/paginated request "
+                f"\n  [WARN] PAID AWS COST EXPLORER API OPT-IN: $0.01/paginated request "
                 f"(estimated >= ${est_min_pages * CE_USD_PER_PAGE:.2f}, hard cap --ce-max-pages={self.opts['ce_max_pages']} "
                 f"= ${self.opts['ce_max_pages'] * CE_USD_PER_PAGE:.2f})."
             )

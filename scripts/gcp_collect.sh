@@ -268,6 +268,7 @@ class _RunLogger:
         self.non_interactive = non_interactive
         self.live_tty = bool(runtime.is_tty() and not non_interactive)
         self._live_active = False
+        self._last_progress_hb = -1e9
         self.lines: List[str] = []
 
     def configure(self, *, verbose: bool = False, non_interactive: bool = False) -> None:
@@ -286,6 +287,15 @@ class _RunLogger:
             sys.stdout.write(f"\r\033[K{msg}")
             sys.stdout.flush()
             self._live_active = True
+
+    def progress_tick(self, msg: str, interval_seconds: float = 15.0) -> None:
+        if self.live_tty:
+            self.status(f"  ... {msg}")
+            return
+        now = self._rt.now()
+        if now - self._last_progress_hb >= interval_seconds:
+            self._last_progress_hb = now
+            self.heartbeat(msg)
 
     def log_only(self, msg: str) -> None:
         ts = self._rt.utc_now().strftime("%H:%M:%S")
@@ -746,7 +756,8 @@ def _bq_rest_list_datasets(
         if page_token:
             params["pageToken"] = page_token
         if logger is not None:
-            logger.status(f"  ... Listing BigQuery datasets in {project} (page {page_num}, {len(datasets)} found)...")
+            logger.progress_tick(f"Listing BigQuery datasets in {project} (page {page_num}, {len(datasets)} found)...")
+            logger.debug(f"BigQuery REST datasets page {page_num} (pageToken={'set' if page_token else 'none'})")
         data, err, _status = _bq_rest_get(rt, token, path, params=params)
         if err or data is None:
             return None, err
@@ -826,6 +837,8 @@ def _bq_query_json(
     sql: str,
     max_rows: int = 10000,
     dry_run: bool = False,
+    logger: Optional[_RunLogger] = None,
+    label: Optional[str] = None,
 ) -> Tuple[Optional[Any], Optional[str]]:
     cmd = [
         "bq",
@@ -840,7 +853,10 @@ def _bq_query_json(
     else:
         cmd.append(f"--max_rows={max_rows}")
     cmd.append(sql)
-    res = rt.run_cmd(cmd)
+    if logger is not None and label and hasattr(rt, "run_cmd_with_heartbeat"):
+        res, _elapsed = rt.run_cmd_with_heartbeat(cmd, label, logger)
+    else:
+        res = rt.run_cmd(cmd)
     if res.returncode != 0:
         return None, (res.stderr.strip() or res.stdout.strip() or f"bq query failed (rc={res.returncode})")
     txt = res.stdout.strip()
@@ -1053,7 +1069,7 @@ def _discover_gcp_environment(
     if not active_account:
         errors.append("Not authenticated in gcloud. Run: gcloud auth login")
         return None, errors
-    logger.log(f"  OK Authenticated as : {active_account}")
+    logger.log(f"  [OK] Authenticated as : {active_account}")
 
     # Cloud Shell check via metadata HTTP endpoint
     shell_region: Optional[str] = None
@@ -1078,7 +1094,7 @@ def _discover_gcp_environment(
         active_proj = pr.stdout.strip() if pr.returncode == 0 else ""
         if active_proj and active_proj != "(unset)":
             project = active_proj
-            logger.log(f"  OK Hosting project  : {project} (from active gcloud config)")
+            logger.log(f"  [OK] Hosting project  : {project} (from active gcloud config)")
         else:
             errors.append(
                 "No --project supplied and no active gcloud project set. "
@@ -1086,7 +1102,7 @@ def _discover_gcp_environment(
             )
             return None, errors
     else:
-        logger.log(f"  OK Hosting project  : {project} (explicit --project)")
+        logger.log(f"  [OK] Hosting project  : {project} (explicit --project)")
 
     # Acquire OAuth2 token once for direct paginated BigQuery REST discovery
     tok_res = rt.run_cmd(["gcloud", "auth", "print-access-token"])
@@ -1132,7 +1148,8 @@ def _discover_gcp_environment(
             or "focus" in did.lower()
         ):
             continue
-        logger.status(f"  ... Inspecting BigQuery dataset [{ds_idx}/{total_ds}]: {did}")
+        logger.progress_tick(f"Inspecting BigQuery dataset [{ds_idx}/{total_ds}]: {did}")
+        logger.debug(f"Listing tables in dataset {project}.{did} (location={dloc})")
 
         tbls, terr = _bq_rest_list_tables(rt, access_token, project, did)
         if terr or not tbls:
@@ -1329,25 +1346,26 @@ def _discover_gcp_environment(
         contract_topology = f"gcp_direct_{export_tier}"
 
     logger.log(
-        f"  OK Billing Account  : {billing_account_id} (topology={contract_topology}, "
+        f"  [OK] Billing Account  : {billing_account_id} (topology={contract_topology}, "
         f"open={ba_meta.get('open', 'unknown')}, currency={ba_currency or 'detect-from-data'})"
     )
     logger.log(
-        f"  OK Primary Dataset  : {project}:{bq_dataset} (location={bq_location}, tier={export_tier.upper()})"
+        f"  [OK] Primary Dataset  : {project}:{bq_dataset} (location={bq_location}, tier={export_tier.upper()})"
     )
     logger.log(
-        f"  OK Active Table     : {active_table_name} (rows={active_meta.get('numRows', '?')}, "
-        f"bytes={active_meta.get('numBytes', '?')}, cols={len(schema_fields)})"
+        f"  [OK] Active Table     : {active_table_name} (rows={active_meta.get('numRows', '?')}, "
+        f"size={_fmt_bytes(int(active_meta.get('numBytes') or 0))}, cols={len(schema_fields)})"
     )
+    logger.debug(f"Active table FQN={active_table_fqn}, raw_numBytes={active_meta.get('numBytes', '?')}")
     if pricing_entry:
-        logger.log(f"  OK Pricing Export   : {project}:{pricing_entry['dataset']}.{pricing_entry['table']}")
+        logger.log(f"  [OK] Pricing Export   : {project}:{pricing_entry['dataset']}.{pricing_entry['table']}")
     else:
-        logger.log("  WARN Pricing Export : cloud_pricing_export not found (0-day backfill)")
+        logger.log("  [WARN] Pricing Export : cloud_pricing_export not found (0-day backfill)")
     if cud_subs_entry:
         exp_ms = cud_subs_entry["meta"].get("timePartitioning", {}).get("expirationMs")
         ttl_note = f", TTL={int(exp_ms) // 86400000}d" if (exp_ms and str(exp_ms).isdigit()) else ""
         logger.log(
-            f"  OK CUD Metadata     : {project}:{cud_subs_entry['dataset']}.{cud_subs_entry['table']} "
+            f"  [OK] CUD Metadata     : {project}:{cud_subs_entry['dataset']}.{cud_subs_entry['table']} "
             f"(type={cud_subs_entry['dataset_type']}, rows={cud_subs_entry['meta'].get('numRows', '?')}{ttl_note})"
         )
     else:
@@ -1425,10 +1443,10 @@ def _validate_byo_gcs_dest(
     coloc_ok, coloc_msg = _is_location_colocated(bq_location, bucket_loc)
     errs: List[str] = []
     if not coloc_ok:
-        logger.log(f"  FAIL GCS Co-location: {coloc_msg}")
+        logger.log(f"  [FAIL] GCS Co-location: {coloc_msg}")
         errs.append(f"GCS bucket co-location check failed: {coloc_msg}")
     else:
-        logger.log(f"  OK GCS Co-location  : {coloc_msg}")
+        logger.log(f"  [OK] GCS Co-location  : {coloc_msg}")
 
     # Hard fail on Bucket Retention Lock / active retention policy
     ret_pol = bmeta.get("retention_policy") or bmeta.get("retentionPolicy") or {}
@@ -1441,14 +1459,14 @@ def _validate_byo_gcs_dest(
             "BigQuery EXPORT DATA (overwrite=true) fails against retained/locked objects; use an unlocked staging bucket."
         )
     else:
-        logger.log("  OK Retention Lock   : none")
+        logger.log("  [OK] Retention Lock   : none")
 
     # Soft Delete check (warning: GCP_GCS_SOFT_DELETE_ENABLED)
     sd = bmeta.get("soft_delete_policy") or bmeta.get("softDeletePolicy") or {}
     sd_secs = int(sd.get("retentionDurationSeconds", 0) or 0)
     if sd_secs > 0:
         logger.log(
-            f"  WARN Soft Delete    : enabled ({sd_secs}s). Consider disabling on dedicated staging bucket:\n"
+            f"  [WARN] Soft Delete    : enabled ({sd_secs}s). Consider disabling on dedicated staging bucket:\n"
             f"      gcloud storage buckets update gs://{parsed['bucket']} --clear-soft-delete"
         )
         limitations.append(
@@ -1464,7 +1482,7 @@ def _validate_byo_gcs_dest(
             }
         )
     else:
-        logger.log("  OK Soft Delete      : disabled (0s)")
+        logger.log("  [OK] Soft Delete      : disabled (0s)")
 
     # Uniform bucket-level access & public access prevention enforcement (hard fail)
     iam_cfg = bmeta.get("iamConfiguration") or {}
@@ -1491,10 +1509,10 @@ def _validate_byo_gcs_dest(
             f"GCS bucket gs://{parsed['bucket']} failed mandatory security pre-flight "
             f"({'; '.join(sec_reasons)}). Harden the bucket first:\n  {harden_cmd}"
         )
-        logger.log(f"  FAIL Bucket Security: {sec_err}")
+        logger.log(f"  [FAIL] Bucket Security: {sec_err}")
         errs.append(sec_err)
     else:
-        logger.log(f"  OK Bucket Security  : uniform_bucket_level_access={ubla}, public_access_prevention={pap}")
+        logger.log(f"  [OK] Bucket Security  : uniform_bucket_level_access={ubla}, public_access_prevention={pap}")
 
     parsed["location"] = bucket_loc
     parsed["location_type"] = bmeta.get("location_type") or bmeta.get("locationType")
@@ -1807,7 +1825,7 @@ def _run_preflight_probe(
         logger.log(f"  [WARN] Stage 1/3 (Partitions): unavailable ({part_err[:140] if part_err else 'empty'})")
 
     # Stage 2: Minimal columnar coverage, observed _PARTITIONDATE bounds, & NUMERIC totals
-    logger.status("  ... Pre-flight Stage 2/3: scanning monthly coverage & exact NUMERIC control totals...")
+    logger.progress_tick("Pre-flight Stage 2/3: scanning monthly coverage & exact NUMERIC control totals...")
     src = _build_source_table_expr(env_ctx, extra_tables)
     start_6 = _ym_to_nodash(window["start_month"])
     end_6 = _ym_to_nodash(window["end_month"])
@@ -1855,7 +1873,9 @@ def _run_preflight_probe(
     GROUP BY 1, 2
     ORDER BY 1 ASC, 2 ASC
     """
-    probe_rows, probe_err = _bq_query_json(rt, proj, loc, probe_sql, max_rows=2000)
+    probe_rows, probe_err = _bq_query_json(
+        rt, proj, loc, probe_sql, max_rows=2000, logger=logger, label="Stage 2 coverage probe"
+    )
     if probe_err or not isinstance(probe_rows, list):
         return None, [f"Stage 2 coverage/reconciliation probe failed: {probe_err}"]
 
@@ -1951,7 +1971,7 @@ def _run_preflight_probe(
     missing_months = [m for m in window["month_list"] if m not in by_month]
 
     logger.log(
-        f"  OK Stage 2 (Coverage): {len(covered_months)}/{window['months']} requested month(s) present "
+        f"  [OK] Stage 2/3 (Coverage): {len(covered_months)}/{window['months']} requested month(s) present "
         f"({total_rows_window:,} rows, currencies={sorted(currencies) or ['none']})"
     )
     if missing_months:
@@ -2029,11 +2049,11 @@ def _run_preflight_probe(
         est_total_scan_bytes = int(sample_bytes * (total_rows_window / sample_rows))
         est_cost_usd = (est_total_scan_bytes / (1024 ** 4)) * BQ_ONDEMAND_USD_PER_TIB
         logger.log(
-            f"  OK Stage 3 (--dry_run): SQL + IAM valid | sample month {sample_ym}={sample_bytes / (1024**2):.2f} MiB "
+            f"  [OK] Stage 3/3 (--dry_run): SQL + IAM valid | sample month {sample_ym}={sample_bytes / (1024**2):.2f} MiB "
             f"| est. full scan={est_total_scan_bytes / (1024**2):.2f} MiB (~${est_cost_usd:.4f} On-Demand before 1 TiB free tier)"
         )
     else:
-        logger.log("  WARN Stage 3 (--dry_run): skipped (0 rows in requested window)")
+        logger.log("  [WARN] Stage 3/3 (--dry_run): skipped (0 rows in requested window)")
 
     bytes_per_row = BYTES_PER_ROW_DETAILED if env_ctx["export_tier"] == "detailed" else BYTES_PER_ROW_STANDARD
     est_uncompressed_csv_bytes = total_rows_window * bytes_per_row
@@ -2455,7 +2475,7 @@ def _run(
             _print_byo_gcs_provisioning(logger, env_ctx["location"], env_ctx["project"], env_ctx["active_account"])
         else:
             logger.log(
-                f"  OK Direct-mode gate : PASSED ({est_rows:,} rows, est. {est_csv_bytes / (1024**2):.1f} MiB uncompressed CSV"
+                f"  [OK] Direct-mode gate : PASSED ({est_rows:,} rows, est. {est_csv_bytes / (1024**2):.1f} MiB uncompressed CSV"
                 + (", overridden via --force-direct" if (direct_gate_reasons and opts["force_direct"]) else "")
                 + ")"
             )
@@ -3424,7 +3444,7 @@ def _run(
                     os.makedirs(os.path.dirname(full_p), exist_ok=True)
                     with open(full_p, "wb") as f_cc:
                         f_cc.write(gz_bytes)
-                logger.log(f"  OK compute_commitments: {len(commits)} Compute Engine commitment(s) saved.")
+                logger.log(f"  [OK] compute_commitments: {len(commits)} Compute Engine commitment(s) saved ({_fmt_bytes(len(gz_bytes))}).")
                 datasets.append(
                     {
                         "name": "compute_commitments",
@@ -3595,7 +3615,7 @@ def _run(
         ):
             err = _gcs_upload_text(rt, f"{dest_run_uri}/{fname}", text_data, ctype)
             if err:
-                logger.log(f"  WARN Failed uploading {fname}: {err[:200]}", err=True)
+                logger.log(f"  [WARN] Failed uploading {fname}: {err[:200]}", err=True)
         if "backfill_checklist.txt" in artifacts:
             _gcs_upload_text(rt, f"{dest_run_uri}/backfill_checklist.txt", checklist_text, "text/plain")
     else:

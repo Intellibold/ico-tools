@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright 2026 Intellibold. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ico-bridge"
+version = "2.0.0"
+description = "Optional operator-side DuckDB streaming bridge CLI for ico-tools v2 manifests and Parquet exports"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+authors = [
+    { name = "Intellibold", email = "security@intellibold.com" },
+]
+dependencies = [
+    "duckdb>=1.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pyarrow>=17.0",
+]
+
+[project.scripts]
+ico-bridge = "ico_bridge.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ico_bridge = ["specs/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

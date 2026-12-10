@@ -24,6 +24,14 @@ Licensed under the Apache License, Version 2.0. See LICENSE in the project root 
 
 ### Commands
 
+Run the full local Tier 1 check suite with one command (uses `uv`, installing it via its official installer if absent, to run `bash -n`, `shellcheck`, stdlib tests + privacy lint on Python `3.9` and `3.12`, and the bridge `pytest` suite on Python `3.12`):
+
+```bash
+bash scripts/dev-check.sh
+```
+
+To run individual checks directly (matching CI jobs):
+
 ```bash
 # 1. Bash syntax check on all collector scripts
 for f in scripts/*.sh; do bash -n "$f"; done

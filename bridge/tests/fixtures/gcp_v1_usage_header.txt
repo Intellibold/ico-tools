@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright 2026 Intellibold. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+#
+# Legacy GCP v1 usage CSV header extracted from:
+#   git show v1.0.0:scripts/gcp_collect.sh (gcp_usage.csv SELECT clause)
+# Stored as a committed fixture so CI does not depend on git tags being fetched.
+sku_id,billing_account_id,project_name,project_id,project_number,project_hierarchy,service_description,service_id,sku_description,currency,cost_type,usage_start_time,usage_end_time,usage_amount,usage_unit,cost_brl,conversion_rate,cost_usd,month_start,year_start,day_start,month_end,year_end,day_end,billing_period_start,billing_period_end,total_credits,credit_type,credit_id,credit_name,credit_full_name

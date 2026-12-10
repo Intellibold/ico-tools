@@ -11,6 +11,7 @@
 #   1. bash -n syntax check on scripts/*.sh
 #   2. shellcheck on scripts/*.sh (via uv tool run shellcheck-py)
 #   3. Stdlib unittest suite and privacy lint on Python 3.9 and 3.12
+#   4. Operator bridge pytest suite on Python 3.12
 #
 # Installs uv via its official installer if not already on PATH. Does not add
 # uv or any virtual environments to the repository.
@@ -47,20 +48,26 @@ if [[ ${#scripts[@]} -eq 0 ]]; then
   exit 1
 fi
 
-echo "==> [1/3] Checking bash syntax (bash -n)..."
+echo "==> [1/4] Checking bash syntax (bash -n)..."
 for script in "${scripts[@]}"; do
   echo "  bash -n $script"
   bash -n "$script"
 done
 
-echo "==> [2/3] Running ShellCheck via uv (shellcheck-py)..."
+echo "==> [2/4] Running ShellCheck via uv (shellcheck-py)..."
 uv tool run --from shellcheck-py shellcheck "${scripts[@]}"
 
-echo "==> [3/3] Running stdlib unittest suite and privacy lint on Python 3.9 and 3.12..."
+echo "==> [3/4] Running stdlib unittest suite and privacy lint on Python 3.9 and 3.12..."
 for pyver in 3.9 3.12; do
   echo "  --- Python ${pyver} ---"
   uv run --python "$pyver" --no-project -- python -m unittest discover -s tests -v
   uv run --python "$pyver" --no-project -- python -m tests.privacy_lint .
 done
+
+echo "==> [4/4] Running operator bridge pytest suite on Python 3.12..."
+(
+  cd "${REPO_ROOT}/bridge"
+  uv run --python 3.12 --no-project --reinstall-package ico-bridge --with "${REPO_ROOT}/bridge[dev]" -- pytest -v
+)
 
 echo "==> All local Tier 1 checks passed."

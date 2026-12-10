@@ -11,7 +11,8 @@ Licensed under the Apache License, Version 2.0. See LICENSE in the project root 
 Mechanical contracts live in automated tests—run `bash scripts/dev-check.sh` rather than re-checking them by hand:
 - CLI and Channel Partner invariants across `scripts/*_collect.sh`: `tests/test_collector_contract.py`
 - Mutating-IAM/storage-provisioning ban, privacy lint, and doc parity: `tests/test_repo_contracts.py`
-- Manifest v2 schema and `datasets/<name>/` path rules: `tests/harness/manifest.py`
+- Manifest v2 schema and `datasets/<name>/` path rules: `tests/harness/manifest.py`, `bridge/src/ico_bridge/manifest.py`
+- Legacy GCP v1 CSV header parity: `bridge/tests/test_gcp_v1_compat.py`
 
 Audit every change against both judgement rules below; report every violation.
 
@@ -20,7 +21,7 @@ Audit every change against both judgement rules below; report every violation.
 Implement any specification requirement stated as *enforce*, *fail*, or *refuse* as a hard failure (non-zero exit or raised error). Keep it hard-failing unless a recorded decision explicitly authorizes downgrading it to a warning or opt-in flag.
 
 - **Why:** Softening a hard gate into a warning or default-pass hides security, pricing-validity, or reconciliation defects behind a green exit `0`.
-- **Codebase example:** `scripts/gcp_collect.sh` initially logged warnings when a BYO GCS bucket lacked Uniform Bucket-Level Access or `enforced` Public Access Prevention instead of enforcing them at pre-flight. It now hard-fails with actionable remediation.
+- **Codebase example:** `scripts/gcp_collect.sh` initially logged warnings when a BYO GCS bucket lacked Uniform Bucket-Level Access or `enforced` Public Access Prevention instead of enforcing them at pre-flight; `bridge/src/ico_bridge/handlers/aws.py` initially hardcoded `status="pass"` on anti-double-counting checks instead of failing on real violations. Both now hard-fail with actionable remediation.
 
 ## 2. Checkpoint only verified output; route failures to `coverage_gaps[]`
 

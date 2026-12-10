@@ -226,6 +226,7 @@ class FakeGcpWorld:
         self.gcs_objects: Dict[str, bytes] = {}
         # Optional pre-seeded GCS object listings by prefix (for multi-shard tests)
         self.gcs_list_override: Dict[str, List[Dict[str, Any]]] = {}
+        self.gcs_list_error_prefixes: set = set()
         self.executed_sqls: List[str] = []
         self.export_sqls: List[str] = []
 
@@ -345,6 +346,9 @@ class FakeGcpWorld:
         if cmd[:4] == ("gcloud", "storage", "objects", "list"):
             pattern = cmd[4]
             prefix = pattern[:-3] if pattern.endswith("/**") else pattern.rstrip("/")
+            for err_pref in self.gcs_list_error_prefixes:
+                if prefix.endswith(err_pref) or prefix == err_pref:
+                    return CmdResult(1, stderr="ERROR: (gcloud.storage.objects.list) 503 Service Unavailable")
             for k, v in self.gcs_list_override.items():
                 if prefix.endswith(k) or prefix == k:
                     return CmdResult(0, stdout=json.dumps(v))
@@ -648,12 +652,35 @@ class GcpDiscoveryAndChannelPartnerTest(unittest.TestCase):
         manifest_raw = world_ok.gcs_objects[f"gs://{SYNTH_BUCKET}/ico-export/run-reseller/manifest.json"]
         manifest = json.loads(manifest_raw.decode("utf-8"))
         assert_valid_manifest_v2(manifest)
+        self.assertEqual(manifest["status"], "partial")
         self.assertTrue(manifest["scope"]["is_channel_partner"])
         self.assertFalse(manifest["scope"]["commercial_pricing_valid"])
         cp_lims = [lim for lim in manifest["limitations"] if lim["code"] == "GCP_CHANNEL_PARTNER_RESELLER"]
         self.assertEqual(len(cp_lims), 1)
         self.assertEqual(cp_lims[0]["severity"], "critical")
         self.assertEqual(cp_lims[0]["doc_anchor"], "gcp-channel-partner-reseller")
+
+        # Case D: --allow-channel-partner --strict MUST exit 2 because Channel Partner runs are partial
+        world_strict = FakeGcpWorld()
+        world_strict.billing_accounts[0]["masterBillingAccount"] = "billingAccounts/AAAAAA-BBBBBB-CCCCCC"
+        rc_strict, _out, err_strict = _invoke(
+            self.mod,
+            [
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+                "--allow-channel-partner",
+                "--strict",
+                "--months",
+                "2",
+                "--run-id",
+                "run-reseller-strict",
+                "--dest",
+                f"gs://{SYNTH_BUCKET}/ico-export",
+            ],
+            world_strict.runtime,
+        )
+        self.assertEqual(rc_strict, 2, err_strict)
 
 
 class GcpByoGcsAndPreflightTest(unittest.TestCase):
@@ -724,12 +751,10 @@ class GcpByoGcsAndPreflightTest(unittest.TestCase):
         self.assertIn("Retention Lock", err_lock)
         self.assertEqual(world_lock.export_sqls, [])
 
-        # 4. Soft Delete enabled + disabled UBLA emits GCP_GCS_SOFT_DELETE_ENABLED warning and proceeds
+        # 4. Soft Delete enabled (with UBLA=True and PAP=enforced) emits GCP_GCS_SOFT_DELETE_ENABLED warning and proceeds
         world_sd = FakeGcpWorld()
         world_sd.bucket_meta[SYNTH_BUCKET]["soft_delete_policy"] = {"retentionDurationSeconds": "604800"}
-        world_sd.bucket_meta[SYNTH_BUCKET]["uniform_bucket_level_access"] = False
-        world_sd.bucket_meta[SYNTH_BUCKET]["public_access_prevention"] = "inherited"
-        rc_sd, out_sd, err_sd = _invoke(
+        rc_sd, _out_sd, err_sd = _invoke(
             self.mod,
             [
                 "--non-interactive",
@@ -745,8 +770,6 @@ class GcpByoGcsAndPreflightTest(unittest.TestCase):
             world_sd.runtime,
         )
         self.assertEqual(rc_sd, 0, err_sd)
-        self.assertIn("--uniform-bucket-level-access", out_sd)
-        self.assertIn("--pap", out_sd)
         manifest = json.loads(
             world_sd.gcs_objects[f"gs://{SYNTH_BUCKET}/ico-export/run-soft-del/manifest.json"].decode("utf-8")
         )
@@ -755,6 +778,72 @@ class GcpByoGcsAndPreflightTest(unittest.TestCase):
         self.assertEqual(len(sd_lims), 1)
         self.assertEqual(sd_lims[0]["severity"], "warning")
         self.assertEqual(sd_lims[0]["doc_anchor"], "gcp-gcs-soft-delete")
+
+    def test_ubla_and_pap_hard_fail_preflight_and_dry_run_with_hardening_command(self) -> None:
+        for label, ubla, pap in (
+            ("ubla_disabled", False, "enforced"),
+            ("pap_inherited", True, "inherited"),
+            ("both_unhardened", False, "inherited"),
+            ("missing_fields", None, None),
+        ):
+            world = FakeGcpWorld()
+            if ubla is None:
+                world.bucket_meta[SYNTH_BUCKET].pop("uniform_bucket_level_access", None)
+            else:
+                world.bucket_meta[SYNTH_BUCKET]["uniform_bucket_level_access"] = ubla
+            if pap is None:
+                world.bucket_meta[SYNTH_BUCKET].pop("public_access_prevention", None)
+            else:
+                world.bucket_meta[SYNTH_BUCKET]["public_access_prevention"] = pap
+
+            rc, out, err = _invoke(
+                self.mod,
+                [
+                    "--non-interactive",
+                    "--skip-disclaimer",
+                    "--skip-acl-review",
+                    "--months",
+                    "2",
+                    "--dest",
+                    f"gs://{SYNTH_BUCKET}/ico-export",
+                ],
+                world.runtime,
+            )
+            self.assertEqual(rc, 1, f"{label}: expected exit 1, got {rc}")
+            combined = out + "\n" + err
+            self.assertIn(f"gcloud storage buckets update gs://{SYNTH_BUCKET}", combined, label)
+            self.assertEqual(world.export_sqls, [], f"{label}: must not run EXPORT DATA on unhardened bucket")
+
+            # --dry-run must report UBLA/PAP as a blocker (status=blocked, ready=False, exit 1)
+            world_dry = FakeGcpWorld()
+            world_dry.bucket_meta[SYNTH_BUCKET] = dict(world.bucket_meta[SYNTH_BUCKET])
+            with tempfile.TemporaryDirectory() as tmpdir:
+                report_path = Path(tmpdir) / f"dry_{label}.json"
+                rc_dry, out_dry, err_dry = _invoke(
+                    self.mod,
+                    [
+                        "--dry-run",
+                        "--non-interactive",
+                        "--skip-disclaimer",
+                        "--months",
+                        "2",
+                        "--dest",
+                        f"gs://{SYNTH_BUCKET}/ico-export",
+                        "--out",
+                        str(report_path),
+                    ],
+                    world_dry.runtime,
+                )
+                self.assertEqual(rc_dry, 1, f"{label} dry-run: expected exit 1, got {rc_dry}")
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                assert_valid_manifest_v2(report)
+                self.assertEqual(report["status"], "blocked", label)
+                self.assertFalse(report["preflight"]["ready"], label)
+                self.assertTrue(
+                    any("gcloud storage buckets update" in e for e in report["preflight"]["errors"]),
+                    f"{label}: expected hardening command in preflight.errors: {report['preflight']['errors']}",
+                )
+                self.assertIn("BLOCKED", out_dry + "\n" + err_dry, label)
 
     def test_preflight_avoids_reserved_as_rows_detects_incomplete_closed_month_and_enforces_strict(self) -> None:
         # Truncated closed month 2025-11 (max_usage_date=2025-11-18 < 2025-11-29)
@@ -1089,6 +1178,134 @@ class GcpStorageExportAndResumeTest(unittest.TestCase):
         assert_valid_manifest_v2(manifest)
         self.assertEqual(manifest["scope"]["extra_tables"], [extra_tbl])
 
+    def test_null_invoice_month_rows_not_exported_as_unbilled_and_recorded_in_notes(self) -> None:
+        world = FakeGcpWorld()
+        world.probe_rows.append(
+            {
+                "invoice_month": "__NULL__",
+                "currency": "USD",
+                "row_count": "17",
+                "regular_rows": "17",
+                "tax_rows": "0",
+                "adjustment_rows": "0",
+                "rounding_error_rows": "0",
+                "null_cost_at_list_rows": "0",
+                "cud_credit_rows": "0",
+                "non_default_cm_rows": "0",
+                "commitment_fee_rows": "0",
+                "min_usage_date": "2026-01-01",
+                "max_usage_date": "2026-01-01",
+                "min_part_date": "2026-01-01",
+                "max_part_date": "2026-01-01",
+                "has_null_partition": "false",
+                "gross_cost_exact": "12.000000000",
+                "total_credits_exact": "0.000000000",
+                "net_cost_exact": "12.000000000",
+                "cost_at_list_exact": "12.000000000",
+            }
+        )
+        rc, _out, err = _invoke(
+            self.mod,
+            [
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+                "--months",
+                "2",
+                "--run-id",
+                "run-no-unbilled",
+                "--dest",
+                f"gs://{SYNTH_BUCKET}/ico-export",
+            ],
+            world.runtime,
+        )
+        self.assertEqual(rc, 0, err)
+        # Must NEVER export a period=unbilled partition
+        self.assertFalse(
+            any("period=unbilled" in s or "invoice.month IS NULL" in s for s in world.export_sqls),
+            f"Must not export period=unbilled: {world.export_sqls}",
+        )
+        manifest = json.loads(
+            world.gcs_objects[f"gs://{SYNTH_BUCKET}/ico-export/run-no-unbilled/manifest.json"].decode("utf-8")
+        )
+        assert_valid_manifest_v2(manifest)
+        for ds in manifest["datasets"]:
+            for fobj in ds["files"]:
+                self.assertIsNotNone(fobj["period"])
+                self.assertNotIn("unbilled", fobj["path"])
+        notes = manifest["reconciliation_hints"]["notes"]
+        self.assertTrue(
+            any("17" in note and "invoice.month" in note for note in notes),
+            f"Expected NULL invoice.month count (17) in reconciliation_hints.notes, got: {notes}",
+        )
+
+    def test_gcs_list_failure_or_empty_files_never_checkpointed_and_retried_on_resume(self) -> None:
+        world = FakeGcpWorld()
+        run_id = "run-empty-gcs-list"
+        run_uri = f"gs://{SYNTH_BUCKET}/ico-export/{run_id}"
+        nov_prefix = f"{run_uri}/datasets/billing_detailed/period=2025-11"
+        dec_prefix = f"{run_uri}/datasets/billing_detailed/period=2025-12"
+        # Simulate listing error on 2025-11 and empty listing [] on 2025-12
+        world.gcs_list_error_prefixes.add(nov_prefix)
+        world.gcs_list_override[dec_prefix] = []
+
+        rc1, _out1, err1 = _invoke(
+            self.mod,
+            [
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+                "--months",
+                "2",
+                "--run-id",
+                run_id,
+                "--dest",
+                f"gs://{SYNTH_BUCKET}/ico-export",
+            ],
+            world.runtime,
+        )
+        self.assertEqual(rc1, 0, err1)
+        cp = json.loads(world.gcs_objects[f"{run_uri}/checkpoint.json"].decode("utf-8"))
+        done_usage = cp.get("completed", {}).get("billing_detailed", {})
+        self.assertNotIn("2025-11", done_usage)
+        self.assertNotIn("2025-12", done_usage)
+
+        m1 = json.loads(world.gcs_objects[f"{run_uri}/manifest.json"].decode("utf-8"))
+        assert_valid_manifest_v2(m1)
+        self.assertEqual(m1["status"], "partial")
+        usage_ds1 = next(d for d in m1["datasets"] if d["name"] == "billing_detailed")
+        self.assertIn(usage_ds1["status"], ("partial", "failed"))
+        usage_gaps = [g for g in m1["coverage_gaps"] if g["dataset"] == "billing_detailed"]
+        self.assertTrue(usage_gaps)
+        self.assertEqual(sorted(usage_gaps[0]["missing_months"]), ["2025-11", "2025-12"])
+        self.assertIn("GCP_INCOMPLETE_MONTH_COVERAGE", {lim["code"] for lim in m1["limitations"]})
+
+        # Clear GCS listing failures and --resume: both months must be retried and complete
+        world.gcs_list_error_prefixes.clear()
+        world.gcs_list_override.pop(dec_prefix, None)
+        world.export_sqls.clear()
+
+        rc2, _out2, err2 = _invoke(
+            self.mod,
+            [
+                "--resume",
+                run_uri,
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+                "--months",
+                "2",
+            ],
+            world.runtime,
+        )
+        self.assertEqual(rc2, 0, err2)
+        self.assertTrue(any("period=2025-11" in s for s in world.export_sqls))
+        self.assertTrue(any("period=2025-12" in s for s in world.export_sqls))
+        m2 = json.loads(world.gcs_objects[f"{run_uri}/manifest.json"].decode("utf-8"))
+        assert_valid_manifest_v2(m2)
+        self.assertEqual(m2["status"], "complete")
+        self.assertEqual(m2["actual_coverage"]["covered_months"], ["2025-11", "2025-12"])
+
 
 class GcpSiblingsDirectGateAndInteractiveTest(unittest.TestCase):
     @classmethod
@@ -1148,6 +1365,15 @@ class GcpSiblingsDirectGateAndInteractiveTest(unittest.TestCase):
             },
         )
         self.assertIn("GCP_CUD_SUBSCRIPTIONS_TTL", {lim["code"] for lim in m1["limitations"]})
+        # Snapshot datasets must carry as-of YYYY-MM period, never None
+        for ds in m1["datasets"]:
+            for fobj in ds["files"]:
+                self.assertIsNotNone(fobj["period"], f"Dataset {ds['name']} file has null period")
+                self.assertRegex(fobj["period"], r"^\d{4}-(0[1-9]|1[0-2])$")
+        cud_sub_ds = next(d for d in m1["datasets"] if d["name"] == "cud_subscriptions")
+        self.assertEqual(cud_sub_ds["files"][0]["period"], "2026-01")
+        cc_ds = next(d for d in m1["datasets"] if d["name"] == "compute_commitments")
+        self.assertEqual(cc_ds["files"][0]["period"], "2026-01")
 
         # Run 2: Standard table only, no pricing export, --skip-compute-commitments
         world2 = FakeGcpWorld()

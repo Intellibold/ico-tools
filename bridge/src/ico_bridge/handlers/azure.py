@@ -8,124 +8,38 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 import duckdb
 
 from ico_bridge.errors import BridgeIntegrityError, ManifestValidationError, ReconciliationError
 from ico_bridge.handlers import BridgeContext
-from ico_bridge.models import HyperscalerResult, OutputArtifact, ResolvedDataset, TieOutCheck
-
-_NUMERIC_TYPE_PREFIXES = (
-    "TINYINT",
-    "SMALLINT",
-    "INTEGER",
-    "BIGINT",
-    "HUGEINT",
-    "UTINYINT",
-    "USMALLINT",
-    "UINTEGER",
-    "UBIGINT",
-    "FLOAT",
-    "DOUBLE",
-    "DECIMAL",
+from ico_bridge.handlers.sql_helpers import (
+    ColumnInfo,
+    RelationSchema,
+    build_reader_sql,
+    describe_relation,
+    format_decimal_9,
+    quote_ident,
+    quote_str,
 )
-_TEMPORAL_TYPE_PREFIXES = ("DATE", "TIMESTAMP")
+from ico_bridge.models import HyperscalerResult, OutputArtifact, TieOutCheck
 
 
-def _quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
-def _quote_str(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _is_numeric_type(duck_type: str) -> bool:
-    upper = duck_type.upper()
-    return any(upper.startswith(p) for p in _NUMERIC_TYPE_PREFIXES)
-
-
-def _is_temporal_type(duck_type: str) -> bool:
-    upper = duck_type.upper()
-    return any(upper.startswith(p) for p in _TEMPORAL_TYPE_PREFIXES)
-
-
-def _build_reader_sql(datasets: Sequence[ResolvedDataset]) -> str:
-    """Build a DuckDB relation reading strictly the manifest-enumerated files for these datasets."""
-    # Group by format (typically all datasets of the same basis share one format; if mixed, UNION ALL BY NAME).
-    by_format: Dict[str, List[str]] = {}
-    for ds in datasets:
-        for rf in ds.files:
-            by_format.setdefault(ds.format, []).append(str(rf.path))
-
-    parts: List[str] = []
-    for fmt, paths in by_format.items():
-        list_literal = "[" + ", ".join(_quote_str(p) for p in paths) + "]"
-        if fmt == "parquet":
-            parts.append(f"SELECT * FROM read_parquet({list_literal}, union_by_name=true)")
-        elif fmt == "csv":
-            parts.append(
-                f"SELECT * FROM read_csv({list_literal}, header=true, union_by_name=true, auto_detect=true)"
-            )
-        elif fmt == "jsonl":
-            parts.append(
-                f"SELECT * FROM read_json_auto({list_literal}, union_by_name=true)"
-            )
-        else:
-            raise ManifestValidationError(f"Unsupported Azure dataset format: {fmt!r}")
-
-    if len(parts) == 1:
-        return f"({parts[0]})"
-    return "(" + " UNION ALL BY NAME ".join(parts) + ")"
-
-
-def _describe_relation(
-    con: duckdb.DuckDBPyConnection,
-    relation_sql: str,
-) -> Dict[str, Tuple[str, str]]:
-    """Return case-folded map: lower_col_name -> (actual_col_name, duck_type)."""
-    try:
-        rows = con.execute(f"DESCRIBE SELECT * FROM {relation_sql}").fetchall()
-    except duckdb.Error as exc:
-        raise BridgeIntegrityError(f"Failed to inspect input files with DuckDB: {exc}") from exc
-    col_map: Dict[str, Tuple[str, str]] = {}
-    for row in rows:
-        actual_name = str(row[0])
-        duck_type = str(row[1])
-        col_map.setdefault(actual_name.lower(), (actual_name, duck_type))
-    return col_map
-
-
-def _find_matching_columns(
-    aliases: Sequence[str],
-    col_map: Dict[str, Tuple[str, str]],
-) -> List[Tuple[str, str]]:
-    found: List[Tuple[str, str]] = []
-    seen: set[str] = set()
-    for alias in aliases:
-        key = alias.lower()
-        if key in col_map and key not in seen:
-            seen.add(key)
-            found.append(col_map[key])
-    return found
-
-
-def _varchar_coalesce(matches: Sequence[Tuple[str, str]]) -> str:
+def _varchar_coalesce(matches: Sequence[ColumnInfo]) -> str:
     if not matches:
         return "CAST(NULL AS VARCHAR)"
-    exprs = [f"NULLIF(CAST({_quote_ident(name)} AS VARCHAR), '')" for name, _ in matches]
+    exprs = [f"NULLIF(CAST({quote_ident(col.name)} AS VARCHAR), '')" for col in matches]
     return exprs[0] if len(exprs) == 1 else f"COALESCE({', '.join(exprs)})"
 
 
-def _numeric_coalesce(matches: Sequence[Tuple[str, str]], fallback_type: str = "DOUBLE") -> str:
+def _numeric_coalesce(matches: Sequence[ColumnInfo], fallback_type: str = "DOUBLE") -> str:
     if not matches:
         return f"CAST(NULL AS {fallback_type})"
     exprs: List[str] = []
-    for name, dtype in matches:
-        q = _quote_ident(name)
-        if _is_numeric_type(dtype):
+    for col in matches:
+        q = quote_ident(col.name)
+        if col.is_numeric:
             exprs.append(q)
         else:
             exprs.append(f"TRY_CAST(NULLIF(trim(CAST({q} AS VARCHAR)), '') AS {fallback_type})")
@@ -133,7 +47,7 @@ def _numeric_coalesce(matches: Sequence[Tuple[str, str]], fallback_type: str = "
 
 
 def _decimal_coalesce(
-    matches: Sequence[Tuple[str, str]],
+    matches: Sequence[ColumnInfo],
     precision: int,
     scale: int,
 ) -> str:
@@ -141,19 +55,19 @@ def _decimal_coalesce(
     if not matches:
         return f"CAST(NULL AS {target_sql})"
     exprs: List[str] = []
-    for name, dtype in matches:
-        q = _quote_ident(name)
-        if _is_numeric_type(dtype):
+    for col in matches:
+        q = quote_ident(col.name)
+        if col.is_numeric:
             exprs.append(f"TRY_CAST({q} AS {target_sql})")
         else:
             exprs.append(f"TRY_CAST(NULLIF(trim(CAST({q} AS VARCHAR)), '') AS {target_sql})")
     return exprs[0] if len(exprs) == 1 else f"COALESCE({', '.join(exprs)})"
 
 
-def _date_iso_single(name: str, dtype: str, sentinel_cutoff: str) -> str:
-    q = _quote_ident(name)
-    cutoff_lit = _quote_str(sentinel_cutoff)
-    if _is_temporal_type(dtype):
+def _date_iso_single(col: ColumnInfo, sentinel_cutoff: str) -> str:
+    q = quote_ident(col.name)
+    cutoff_lit = quote_str(sentinel_cutoff)
+    if col.is_temporal:
         return (
             f"CASE WHEN {q} IS NULL THEN NULL "
             f"WHEN CAST({q} AS DATE) <= DATE {cutoff_lit} THEN NULL "
@@ -176,47 +90,47 @@ def _date_iso_single(name: str, dtype: str, sentinel_cutoff: str) -> str:
 
 
 def _date_iso_coalesce(
-    matches: Sequence[Tuple[str, str]],
+    matches: Sequence[ColumnInfo],
     sentinel_cutoff: str,
 ) -> str:
     if not matches:
         return "CAST(NULL AS VARCHAR)"
-    exprs = [_date_iso_single(name, dtype, sentinel_cutoff) for name, dtype in matches]
+    exprs = [_date_iso_single(col, sentinel_cutoff) for col in matches]
     return exprs[0] if len(exprs) == 1 else f"COALESCE({', '.join(exprs)})"
 
 
 def _default_azure_kind(
     manifest: Dict[str, Any],
-    col_map: Dict[str, Tuple[str, str]],
+    schema: RelationSchema,
 ) -> str:
     topology = str((manifest.get("scope") or {}).get("contract_topology", "")).strip().lower()
     if any(tok in topology for tok in ("mca", "mpa", "csp", "modern")):
         return "modern"
     if any(tok in topology for tok in ("ea", "mosp", "payg", "legacy")):
         return "legacy"
-    if "billingprofileid" in col_map or "invoicesectionid" in col_map:
+    if "billingprofileid" in schema or "invoicesectionid" in schema:
         return "modern"
     return "legacy"
 
 
 def _build_azure_projection_sql(
     columns_spec: Sequence[Dict[str, Any]],
-    col_map: Dict[str, Tuple[str, str]],
+    schema: RelationSchema,
     manifest: Dict[str, Any],
     sentinel_cutoff: str,
 ) -> str:
     """Compile the declarative 63-column 03_azure_ingestion spec into DuckDB SELECT expressions."""
     # Pre-resolve shared base expressions referenced by derived fields.
     resource_id_spec = next(c for c in columns_spec if c["target"] == "ResourceId")
-    resource_id_expr = _varchar_coalesce(_find_matching_columns(resource_id_spec["sources"], col_map))
+    resource_id_expr = _varchar_coalesce(schema.find_matching_columns(resource_id_spec["sources"]))
 
     meter_cat_spec = next(c for c in columns_spec if c["target"] == "MeterCategory")
-    meter_cat_expr = _varchar_coalesce(_find_matching_columns(meter_cat_spec["sources"], col_map))
+    meter_cat_expr = _varchar_coalesce(schema.find_matching_columns(meter_cat_spec["sources"]))
 
     consumed_spec = next(c for c in columns_spec if c["target"] == "ConsumedService")
-    consumed_expr = _varchar_coalesce(_find_matching_columns(consumed_spec["sources"], col_map))
+    consumed_expr = _varchar_coalesce(schema.find_matching_columns(consumed_spec["sources"]))
 
-    default_kind = _default_azure_kind(manifest, col_map)
+    default_kind = _default_azure_kind(manifest, schema)
 
     select_items: List[str] = []
     for col_spec in columns_spec:
@@ -224,7 +138,7 @@ def _build_azure_projection_sql(
         sources = col_spec.get("sources", ())
         transform = str(col_spec.get("transform", "direct"))
         logical_type = str(col_spec.get("type", "VARCHAR"))
-        matches = _find_matching_columns(sources, col_map)
+        matches = schema.find_matching_columns(sources)
 
         if transform == "direct":
             if logical_type == "DOUBLE":
@@ -240,7 +154,7 @@ def _build_azure_projection_sql(
         elif transform == "date_iso":
             expr = _date_iso_coalesce(matches, sentinel_cutoff)
         elif transform == "date_iso_fallback":
-            fb_matches = _find_matching_columns(col_spec.get("fallback_sources", ()), col_map)
+            fb_matches = schema.find_matching_columns(col_spec.get("fallback_sources", ()))
             primary_expr = _date_iso_coalesce(matches, sentinel_cutoff)
             fb_expr = _date_iso_coalesce(fb_matches, sentinel_cutoff)
             if not matches and not fb_matches:
@@ -256,9 +170,9 @@ def _build_azure_projection_sql(
                 expr = "CAST(NULL AS BOOLEAN)"
             else:
                 bool_parts: List[str] = []
-                for name, dtype in matches:
-                    q = _quote_ident(name)
-                    if dtype.upper() == "BOOLEAN":
+                for col in matches:
+                    q = quote_ident(col.name)
+                    if col.duck_type.upper() == "BOOLEAN":
                         bool_parts.append(q)
                     else:
                         bool_parts.append(
@@ -303,22 +217,15 @@ def _build_azure_projection_sql(
             expr = f"COALESCE(NULLIF(trim({raw_rt}), ''), {extracted})"
         elif transform == "derive_kind":
             raw_kind = _varchar_coalesce(matches)
-            expr = f"COALESCE(NULLIF(trim({raw_kind}), ''), {_quote_str(default_kind)})"
+            expr = f"COALESCE(NULLIF(trim({raw_kind}), ''), {quote_str(default_kind)})"
         else:
             raise ManifestValidationError(
                 f"Unsupported declarative mapping transform {transform!r} for column {target!r}."
             )
 
-        select_items.append(f"{expr} AS {_quote_ident(target)}")
+        select_items.append(f"{expr} AS {quote_ident(target)}")
 
     return ",\n    ".join(select_items)
-
-
-def _format_decimal_9(value: Any) -> str:
-    if value is None:
-        return "0.000000000"
-    dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    return f"{dec:.9f}"
 
 
 class AzureBridgeHandler:
@@ -400,16 +307,16 @@ class AzureBridgeHandler:
                 row_count = 0
                 total_cost_str = "0.000000000"
             else:
-                relation_sql = _build_reader_sql(non_empty_ds)
-                col_map = _describe_relation(ctx.con, relation_sql)
+                relation_sql = build_reader_sql(non_empty_ds, hyperscaler="azure")
+                schema = describe_relation(ctx.con, relation_sql, context="Azure input")
                 projection_sql = _build_azure_projection_sql(
                     columns_spec,
-                    col_map,
+                    schema,
                     ctx.manifest,
                     sentinel_cutoff,
                 )
                 query_sql = f"SELECT\n    {projection_sql}\nFROM {relation_sql}"
-                escaped_out = _quote_str(str(out_path))
+                escaped_out = quote_str(str(out_path))
                 try:
                     ctx.con.execute(
                         f"COPY ({query_sql}) TO {escaped_out} (HEADER, FORMAT CSV, NULL '')"
@@ -424,7 +331,7 @@ class AzureBridgeHandler:
                     ) from exc
 
                 row_count = int(stats_row[0]) if stats_row and stats_row[0] is not None else 0
-                total_cost_str = _format_decimal_9(stats_row[1] if stats_row else None)
+                total_cost_str = format_decimal_9(stats_row[1] if stats_row else None)
 
             # Row-count tie-out when declared in manifest.
             declared_rows_list = [

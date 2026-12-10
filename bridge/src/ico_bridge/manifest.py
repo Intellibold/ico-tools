@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from ico_bridge.errors import (
@@ -40,6 +41,7 @@ CHANNEL_PARTNER_BANNER = (
 )
 
 _SHA256_CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming chunks
+_YYYY_MM_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 def _stream_sha256(path: Path) -> str:
@@ -144,6 +146,17 @@ def validate_manifest_and_gates(
                 f"datasets[{idx}] file_count ({declared_count}) does not match "
                 f"len(files) ({len(files)})."
             )
+        for f_idx, f_entry in enumerate(files):
+            if not isinstance(f_entry, dict):
+                raise ManifestValidationError(
+                    f"datasets[{idx}].files[{f_idx}] must be an object."
+                )
+            period = f_entry.get("period")
+            if not isinstance(period, str) or not _YYYY_MM_RE.match(period):
+                raise ManifestValidationError(
+                    f"datasets[{idx}].files[{f_idx}].period must be a valid YYYY-MM string "
+                    f"(never null); got {period!r}."
+                )
 
     scope = manifest.get("scope")
     if not isinstance(scope, dict):

@@ -23,7 +23,7 @@ SYNTH_METER_ID = "11111111-1111-1111-1111-111111111111"
 SYNTH_RESERVATION_ID = "22222222-2222-2222-2222-222222222222"
 SYNTH_BENEFIT_ID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 
-# Exact 63-column 03_azure_ingestion contract from scripts/azure_collect.sh lines 184-208.
+# Exact 63-column 03_azure_ingestion target schema contract.
 EXPECTED_AZURE_63_COLUMNS: List[str] = [
     "SubscriptionId",
     "SubscriptionName",

@@ -18,9 +18,17 @@ import duckdb
 
 from ico_bridge.errors import BridgeIntegrityError, ManifestValidationError, ReconciliationError
 from ico_bridge.handlers import BridgeContext
+from ico_bridge.handlers.sql_helpers import (
+    ZERO,
+    RelationSchema,
+    build_reader_sql,
+    describe_relation,
+    format_decimal_9,
+    quote_ident,
+    quote_str,
+    to_decimal,
+)
 from ico_bridge.models import HyperscalerResult, ResolvedDataset, TieOutCheck
-
-_ZERO = Decimal("0")
 
 _CUR_COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
     "billing_period": ("billing_period", "billingPeriod"),
@@ -55,76 +63,13 @@ _CUR_COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
 }
 
 
-def _quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
-def _quote_str(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _format_decimal_9(value: Any) -> str:
-    if value is None:
-        return "0.000000000"
-    dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    return f"{dec:.9f}"
-
-
-def _to_decimal(value: Any) -> Decimal:
-    if value is None:
-        return _ZERO
-    return value if isinstance(value, Decimal) else Decimal(str(value))
-
-
-def _build_reader_sql(datasets: Sequence[ResolvedDataset]) -> str:
-    by_format: Dict[str, List[str]] = {}
-    for ds in datasets:
-        for rf in ds.files:
-            by_format.setdefault(ds.format, []).append(str(rf.path))
-
-    parts: List[str] = []
-    for fmt, paths in by_format.items():
-        list_literal = "[" + ", ".join(_quote_str(p) for p in paths) + "]"
-        if fmt == "parquet":
-            parts.append(f"SELECT * FROM read_parquet({list_literal}, union_by_name=true)")
-        elif fmt == "csv":
-            parts.append(
-                f"SELECT * FROM read_csv({list_literal}, header=true, union_by_name=true, auto_detect=true)"
-            )
-        elif fmt == "jsonl":
-            parts.append(
-                f"SELECT * FROM read_json_auto({list_literal}, union_by_name=true)"
-            )
-        else:
-            raise ManifestValidationError(f"Unsupported AWS dataset format: {fmt!r}")
-
-    if len(parts) == 1:
-        return f"({parts[0]})"
-    return "(" + " UNION ALL BY NAME ".join(parts) + ")"
-
-
-def _describe_relation(
-    con: duckdb.DuckDBPyConnection,
-    relation_sql: str,
-) -> Dict[str, Tuple[str, str]]:
-    try:
-        rows = con.execute(f"DESCRIBE SELECT * FROM {relation_sql}").fetchall()
-    except duckdb.Error as exc:
-        raise BridgeIntegrityError(f"Failed to inspect AWS CUR files with DuckDB: {exc}") from exc
-    col_map: Dict[str, Tuple[str, str]] = {}
-    for row in rows:
-        actual_name = str(row[0])
-        duck_type = str(row[1])
-        col_map.setdefault(actual_name.lower(), (actual_name, duck_type))
-    return col_map
-
-
-def _resolve_col(col_map: Dict[str, Tuple[str, str]], logical_name: str) -> Optional[str]:
+def _find_cur_column_name(schema: RelationSchema, logical_name: str) -> Optional[str]:
+    """Return the actual DuckDB column name matching a logical CUR column or its legacy alias."""
     candidates = _CUR_COLUMN_ALIASES.get(logical_name, (logical_name,))
     for cand in candidates:
-        entry = col_map.get(cand.lower())
-        if entry is not None:
-            return entry[0]
+        actual = schema.actual_name(cand)
+        if actual is not None:
+            return actual
     return None
 
 
@@ -173,7 +118,7 @@ def _load_invoice_summaries(
                                 "billing_period": period,
                                 "invoice_id": str(inv_id),
                                 "currency": currency,
-                                "total_amount": _to_decimal(total_raw),
+                                "total_amount": to_decimal(total_raw),
                             }
                         )
 
@@ -196,7 +141,7 @@ def _load_invoice_summaries(
                                 "billing_period": str(period),
                                 "invoice_id": str(inv_id),
                                 "currency": currency,
-                                "total_amount": _to_decimal(total_raw),
+                                "total_amount": to_decimal(total_raw),
                             }
                         )
 
@@ -334,17 +279,17 @@ class AwsBridgeHandler:
         for ds in cur_ds:
             dataset_actions[ds.name] = "validated_cur_parquet"
 
-        relation_sql = _build_reader_sql(non_empty_cur)
-        col_map = _describe_relation(ctx.con, relation_sql)
+        relation_sql = build_reader_sql(non_empty_cur, hyperscaler="aws")
+        schema = describe_relation(ctx.con, relation_sql, context="AWS CUR")
 
         # 4a. Validate String -> DECIMAL(38,9) casts.
         validated_decimals: Dict[str, Dict[str, Any]] = {}
         dec_failures: List[str] = []
         for col in str_decimal_cols:
-            if col.lower() not in col_map:
+            actual = schema.actual_name(col)
+            if actual is None:
                 continue
-            actual = col_map[col.lower()][0]
-            q = _quote_ident(actual)
+            q = quote_ident(actual)
             try:
                 row = ctx.con.execute(
                     f"""
@@ -367,7 +312,7 @@ class AwsBridgeHandler:
 
             non_empty = int(row[0]) if row and row[0] is not None else 0
             failed = int(row[1]) if row and row[1] is not None else 0
-            col_sum = _format_decimal_9(row[2] if row else None)
+            col_sum = format_decimal_9(row[2] if row else None)
             if failed > 0:
                 dec_failures.append(f"{actual} ({failed} uncastable value(s))")
             validated_decimals[col] = {
@@ -393,10 +338,10 @@ class AwsBridgeHandler:
         validated_timestamps: Dict[str, Dict[str, Any]] = {}
         ts_failures: List[str] = []
         for col in str_timestamp_cols:
-            if col.lower() not in col_map:
+            actual = schema.actual_name(col)
+            if actual is None:
                 continue
-            actual = col_map[col.lower()][0]
-            q = _quote_ident(actual)
+            q = quote_ident(actual)
             try:
                 row = ctx.con.execute(
                     f"""
@@ -436,20 +381,20 @@ class AwsBridgeHandler:
         )
 
         # 4c. Anti-double-counting checks (unblended vs net_unblended; RIFee/SP fees vs amortized covered usage).
-        unblended_col = _resolve_col(col_map, "line_item_unblended_cost")
+        unblended_col = _find_cur_column_name(schema, "line_item_unblended_cost")
         if unblended_col is None:
             raise ManifestValidationError(
                 "AWS CUR dataset is missing required line_item_unblended_cost column."
             )
-        net_col = _resolve_col(col_map, "line_item_net_unblended_cost")
-        type_col = _resolve_col(col_map, "line_item_line_item_type")
+        net_col = _find_cur_column_name(schema, "line_item_net_unblended_cost")
+        type_col = _find_cur_column_name(schema, "line_item_line_item_type")
 
-        q_unblended = f"CAST({_quote_ident(unblended_col)} AS DECIMAL(38,9))"
-        q_net = f"CAST({_quote_ident(net_col)} AS DECIMAL(38,9))" if net_col else "CAST(NULL AS DECIMAL(38,9))"
-        q_type = f"CAST({_quote_ident(type_col)} AS VARCHAR)" if type_col else "CAST('' AS VARCHAR)"
+        q_unblended = f"CAST({quote_ident(unblended_col)} AS DECIMAL(38,9))"
+        q_net = f"CAST({quote_ident(net_col)} AS DECIMAL(38,9))" if net_col else "CAST(NULL AS DECIMAL(38,9))"
+        q_type = f"CAST({quote_ident(type_col)} AS VARCHAR)" if type_col else "CAST('' AS VARCHAR)"
 
-        disc_list_sql = ", ".join(_quote_str(t) for t in standalone_discounts)
-        commit_list_sql = ", ".join(_quote_str(t) for t in cash_commit_types)
+        disc_list_sql = ", ".join(quote_str(t) for t in standalone_discounts)
+        commit_list_sql = ", ".join(quote_str(t) for t in cash_commit_types)
 
         try:
             dc_row = ctx.con.execute(
@@ -471,6 +416,15 @@ class AwsBridgeHandler:
                     COALESCE(
                         SUM(CASE WHEN {q_type} IN ('SavingsPlanCoveredUsage', 'SavingsPlanNegation') THEN {q_unblended} ELSE CAST(0 AS DECIMAL(38,9)) END),
                         CAST(0 AS DECIMAL(38,9))
+                    ),
+                    COUNT(*) FILTER (WHERE {q_type} IN ({disc_list_sql})),
+                    COALESCE(
+                        SUM(CASE WHEN {q_type} IN ({disc_list_sql}) THEN COALESCE({q_net}, CAST(0 AS DECIMAL(38,9))) ELSE CAST(0 AS DECIMAL(38,9)) END),
+                        CAST(0 AS DECIMAL(38,9))
+                    ),
+                    COALESCE(
+                        SUM(CASE WHEN {q_type} = 'DiscountedUsage' THEN {q_unblended} ELSE CAST(0 AS DECIMAL(38,9)) END),
+                        CAST(0 AS DECIMAL(38,9))
                     )
                 FROM {relation_sql}
                 """
@@ -478,39 +432,76 @@ class AwsBridgeHandler:
         except duckdb.Error as exc:
             raise BridgeIntegrityError(f"DuckDB failed AWS anti-double-counting checks: {exc}") from exc
 
-        cash_unblended = _to_decimal(dc_row[0] if dc_row else None)
-        standalone_disc_total = _to_decimal(dc_row[1] if dc_row else None)
-        net_excl_disc = _to_decimal(dc_row[2] if dc_row else None)
-        cash_commit_fees = _to_decimal(dc_row[3] if dc_row else None)
-        sp_negation_net = _to_decimal(dc_row[4] if dc_row else None)
+        cash_unblended = to_decimal(dc_row[0] if dc_row else None)
+        standalone_disc_total = to_decimal(dc_row[1] if dc_row else None)
+        net_excl_disc = to_decimal(dc_row[2] if dc_row else None)
+        cash_commit_fees = to_decimal(dc_row[3] if dc_row else None)
+        sp_negation_net = to_decimal(dc_row[4] if dc_row else None)
+        standalone_disc_count = int(dc_row[5]) if dc_row and dc_row[5] is not None else 0
+        standalone_disc_net_total = to_decimal(dc_row[6] if dc_row else None)
+        discounted_usage_unblended = to_decimal(dc_row[7] if dc_row else None)
+
+        base_abs_tol = abs_tol_by_cur.get("DEFAULT", Decimal("0.05"))
+        unblended_violations: List[str] = []
+        if net_col is not None:
+            if standalone_disc_count > 0:
+                if abs(standalone_disc_net_total) > base_abs_tol:
+                    unblended_violations.append(
+                        f"standalone discount row(s) carry non-zero line_item_net_unblended_cost "
+                        f"({format_decimal_9(standalone_disc_net_total)}), which double-counts discounts "
+                        f"against net usage rows"
+                    )
+                unblended_vs_net_delta = abs(cash_unblended - net_excl_disc)
+                unblended_rel_thresh = abs(cash_unblended) * rel_tol
+                if unblended_vs_net_delta > base_abs_tol and (
+                    cash_unblended == ZERO or unblended_vs_net_delta > unblended_rel_thresh
+                ):
+                    unblended_violations.append(
+                        f"cash line_item_unblended_cost ({format_decimal_9(cash_unblended)}) does not "
+                        f"reconcile with line_item_net_unblended_cost excluding standalone discounts "
+                        f"({format_decimal_9(net_excl_disc)}, delta={format_decimal_9(cash_unblended - net_excl_disc)})"
+                    )
+            elif cash_unblended >= ZERO and net_excl_disc > cash_unblended + base_abs_tol:
+                unblended_violations.append(
+                    f"line_item_net_unblended_cost ({format_decimal_9(net_excl_disc)}) exceeds gross "
+                    f"line_item_unblended_cost ({format_decimal_9(cash_unblended)})"
+                )
+
+        if unblended_violations:
+            raise ReconciliationError(
+                "AWS anti-double-counting check (unblended vs net_unblended) failed: "
+                + "; ".join(unblended_violations)
+            )
 
         tie_out_checks.append(
             TieOutCheck(
                 name="aws_anti_double_count_unblended_vs_net",
                 status="pass",
                 message=(
-                    f"Kept line_item_unblended_cost ({_format_decimal_9(cash_unblended)}) separate "
-                    f"from line_item_net_unblended_cost excl. standalone discounts "
-                    f"({_format_decimal_9(net_excl_disc)})."
+                    f"Verified line_item_unblended_cost ({format_decimal_9(cash_unblended)}) vs "
+                    f"line_item_net_unblended_cost excl. standalone discounts "
+                    f"({format_decimal_9(net_excl_disc)})."
                 ),
                 details={
-                    "cash_unblended_total": _format_decimal_9(cash_unblended),
-                    "standalone_discount_unblended_total": _format_decimal_9(standalone_disc_total),
-                    "net_unblended_excl_standalone_discounts": _format_decimal_9(net_excl_disc),
+                    "cash_unblended_total": format_decimal_9(cash_unblended),
+                    "standalone_discount_unblended_total": format_decimal_9(standalone_disc_total),
+                    "standalone_discount_net_total": format_decimal_9(standalone_disc_net_total),
+                    "standalone_discount_row_count": standalone_disc_count,
+                    "net_unblended_excl_standalone_discounts": format_decimal_9(net_excl_disc),
                     "has_net_unblended_column": net_col is not None,
                 },
             )
         )
 
-        ri_eff_col = _resolve_col(col_map, "reservation_effective_cost")
-        sp_eff_col = _resolve_col(col_map, "savings_plan_savings_plan_effective_cost")
+        ri_eff_col = _find_cur_column_name(schema, "reservation_effective_cost")
+        sp_eff_col = _find_cur_column_name(schema, "savings_plan_savings_plan_effective_cost")
         ri_eff_expr = (
-            f"CASE WHEN {q_type} = 'DiscountedUsage' THEN COALESCE(CAST({_quote_ident(ri_eff_col)} AS DECIMAL(38,9)), CAST(0 AS DECIMAL(38,9))) ELSE CAST(0 AS DECIMAL(38,9)) END"
+            f"CASE WHEN {q_type} = 'DiscountedUsage' THEN COALESCE(CAST({quote_ident(ri_eff_col)} AS DECIMAL(38,9)), CAST(0 AS DECIMAL(38,9))) ELSE CAST(0 AS DECIMAL(38,9)) END"
             if ri_eff_col
             else "CAST(0 AS DECIMAL(38,9))"
         )
         sp_eff_expr = (
-            f"CASE WHEN {q_type} = 'SavingsPlanCoveredUsage' THEN COALESCE(CAST({_quote_ident(sp_eff_col)} AS DECIMAL(38,9)), CAST(0 AS DECIMAL(38,9))) ELSE CAST(0 AS DECIMAL(38,9)) END"
+            f"CASE WHEN {q_type} = 'SavingsPlanCoveredUsage' THEN COALESCE(CAST({quote_ident(sp_eff_col)} AS DECIMAL(38,9)), CAST(0 AS DECIMAL(38,9))) ELSE CAST(0 AS DECIMAL(38,9)) END"
             if sp_eff_col
             else "CAST(0 AS DECIMAL(38,9))"
         )
@@ -521,37 +512,58 @@ class AwsBridgeHandler:
         except duckdb.Error as exc:
             raise BridgeIntegrityError(f"DuckDB failed AWS amortized commitment check: {exc}") from exc
 
-        amort_covered_total = _to_decimal(amort_row[0] if amort_row else None)
+        amort_covered_total = to_decimal(amort_row[0] if amort_row else None)
+        commit_violations: List[str] = []
+        if abs(sp_negation_net) > base_abs_tol:
+            commit_violations.append(
+                f"SavingsPlanCoveredUsage + SavingsPlanNegation unblended net is "
+                f"{format_decimal_9(sp_negation_net)} (expected 0 within tolerance {base_abs_tol}); "
+                f"missing or unbalanced SavingsPlanNegation double-counts Savings Plans alongside SavingsPlanRecurringFee"
+            )
+        if abs(discounted_usage_unblended) > base_abs_tol:
+            commit_violations.append(
+                f"DiscountedUsage rows carry non-zero line_item_unblended_cost "
+                f"({format_decimal_9(discounted_usage_unblended)}); Reserved Instance covered usage must be 0 "
+                f"in cash unblended basis to avoid double-counting alongside RIFee"
+            )
+
+        if commit_violations:
+            raise ReconciliationError(
+                "AWS anti-double-counting check (commitments) failed: " + "; ".join(commit_violations)
+            )
+
         tie_out_checks.append(
             TieOutCheck(
                 name="aws_anti_double_count_commitments",
                 status="pass",
                 message=(
-                    f"Isolated cash commitment fees ({_format_decimal_9(cash_commit_fees)}) from "
-                    f"amortized covered usage ({_format_decimal_9(amort_covered_total)})."
+                    f"Verified cash commitment fees ({format_decimal_9(cash_commit_fees)}) isolated from "
+                    f"amortized covered usage ({format_decimal_9(amort_covered_total)}) with zero SP negation "
+                    f"and DiscountedUsage cash drift."
                 ),
                 details={
-                    "cash_commitment_fees_total": _format_decimal_9(cash_commit_fees),
-                    "amortized_covered_usage_total": _format_decimal_9(amort_covered_total),
-                    "sp_negation_net_check": _format_decimal_9(sp_negation_net),
+                    "cash_commitment_fees_total": format_decimal_9(cash_commit_fees),
+                    "amortized_covered_usage_total": format_decimal_9(amort_covered_total),
+                    "sp_negation_net_check": format_decimal_9(sp_negation_net),
+                    "discounted_usage_unblended_check": format_decimal_9(discounted_usage_unblended),
                 },
             )
         )
 
         # 4d. Tie out (billing_period, bill_invoice_id) against invoice_summaries.
-        inv_id_col = _resolve_col(col_map, "bill_invoice_id")
+        inv_id_col = _find_cur_column_name(schema, "bill_invoice_id")
         if invoice_summaries and inv_id_col is not None:
-            bp_col = _resolve_col(col_map, "billing_period")
-            bp_start_col = _resolve_col(col_map, "bill_billing_period_start_date")
+            bp_col = _find_cur_column_name(schema, "billing_period")
+            bp_start_col = _find_cur_column_name(schema, "bill_billing_period_start_date")
             if bp_col is not None:
-                bp_expr = f"trim(CAST({_quote_ident(bp_col)} AS VARCHAR))"
+                bp_expr = f"trim(CAST({quote_ident(bp_col)} AS VARCHAR))"
             elif bp_start_col is not None:
-                bp_expr = f"strftime(TRY_CAST({_quote_ident(bp_start_col)} AS TIMESTAMP), '%Y-%m')"
+                bp_expr = f"strftime(TRY_CAST({quote_ident(bp_start_col)} AS TIMESTAMP), '%Y-%m')"
             else:
                 default_period = non_empty_cur[0].files[0].period or ""
-                bp_expr = _quote_str(default_period)
+                bp_expr = quote_str(default_period)
 
-            q_inv_id = f"trim(CAST({_quote_ident(inv_id_col)} AS VARCHAR))"
+            q_inv_id = f"trim(CAST({quote_ident(inv_id_col)} AS VARCHAR))"
             try:
                 cur_inv_rows = ctx.con.execute(
                     f"""
@@ -568,7 +580,7 @@ class AwsBridgeHandler:
                 raise BridgeIntegrityError(f"DuckDB failed AWS invoice tie-out aggregation: {exc}") from exc
 
             cur_by_key: Dict[Tuple[str, str], Decimal] = {
-                (str(r[0]), str(r[1])): _to_decimal(r[2]) for r in cur_inv_rows
+                (str(r[0]), str(r[1])): to_decimal(r[2]) for r in cur_inv_rows
             }
 
             invoice_results: List[Dict[str, Any]] = []
@@ -581,7 +593,7 @@ class AwsBridgeHandler:
                 if cur_total is None:
                     tie_failures.append(
                         f"{key[0]}/{key[1]}: invoice present in invoice_summaries "
-                        f"({_format_decimal_9(inv_total)} {cur_code}) but missing in CUR"
+                        f"({format_decimal_9(inv_total)} {cur_code}) but missing in CUR"
                     )
                     continue
 
@@ -589,27 +601,27 @@ class AwsBridgeHandler:
                 abs_delta = abs(delta)
                 abs_thresh = abs_tol_by_cur.get(cur_code, abs_tol_by_cur.get("DEFAULT", Decimal("0.05")))
                 rel_thresh = abs(inv_total) * rel_tol
-                within_tol = abs_delta <= abs_thresh or (inv_total != _ZERO and abs_delta <= rel_thresh)
+                within_tol = abs_delta <= abs_thresh or (inv_total != ZERO and abs_delta <= rel_thresh)
                 pct_delta = (
                     (abs_delta / abs(inv_total)) * Decimal("100")
-                    if inv_total != _ZERO
-                    else _ZERO
+                    if inv_total != ZERO
+                    else ZERO
                 )
                 entry_result = {
                     "billing_period": key[0],
                     "bill_invoice_id": key[1],
                     "currency": cur_code,
-                    "cur_total": _format_decimal_9(cur_total),
-                    "invoice_total": _format_decimal_9(inv_total),
-                    "delta": _format_decimal_9(delta),
+                    "cur_total": format_decimal_9(cur_total),
+                    "invoice_total": format_decimal_9(inv_total),
+                    "delta": format_decimal_9(delta),
                     "pct_delta": f"{pct_delta:.6f}%",
                     "within_tolerance": within_tol,
                 }
                 invoice_results.append(entry_result)
                 if not within_tol:
                     tie_failures.append(
-                        f"{key[0]}/{key[1]} ({cur_code}): CUR={_format_decimal_9(cur_total)} vs "
-                        f"Invoice={_format_decimal_9(inv_total)} (delta={_format_decimal_9(delta)}, "
+                        f"{key[0]}/{key[1]} ({cur_code}): CUR={format_decimal_9(cur_total)} vs "
+                        f"Invoice={format_decimal_9(inv_total)} (delta={format_decimal_9(delta)}, "
                         f"{pct_delta:.6f}%; exceeds <=0.01% and <={abs_thresh} {cur_code})"
                     )
 

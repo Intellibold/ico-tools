@@ -29,6 +29,7 @@ exec python3 /dev/fd/3 "$@" 3<<'PYEOF'
 import calendar
 import csv
 import datetime as dt
+import email.utils
 import gzip
 import hashlib
 import io
@@ -175,6 +176,8 @@ class RealRuntime:
             err_headers = dict(exc.headers.items()) if exc.headers else {}
             err_body = exc.read() if hasattr(exc, "read") else b""
             return HttpResponse(exc.code, err_body, err_headers)
+        except urllib.error.URLError as exc:
+            return HttpResponse(0, str(exc.reason).encode("utf-8"), {})
 
     def now(self) -> float:
         return time.time()
@@ -205,6 +208,7 @@ class RunContext:
         self.rt = runtime
         self.verbose = verbose
         self.log_lines: List[str] = []
+        self._arm_token: Optional[str] = None
 
     def utc_iso(self) -> str:
         return self.rt.utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -243,6 +247,15 @@ class RunContext:
         txt = (r.stdout or "").strip()
         return (json.loads(txt) if txt else {}), ""
 
+    def get_arm_token(self, force_refresh: bool = False) -> Tuple[Optional[str], Optional[str]]:
+        if self._arm_token and not force_refresh:
+            return self._arm_token, None
+        tok_data, terr = self.az_json(["account", "get-access-token", "--resource", ARM_BASE], allow_fail=True)
+        if not tok_data or not tok_data.get("accessToken"):
+            return None, f"Failed to acquire ARM access token: {terr}"
+        self._arm_token = str(tok_data["accessToken"])
+        return self._arm_token, None
+
     def extract_retry_after(self, err_text: str, default_wait: int) -> int:
         for pat in (
             r"x-ms-ratelimit-microsoft\.costmanagement-qpu-retry-after['\":\s=]+(\d+)",
@@ -254,6 +267,30 @@ class RunContext:
                 return max(1, min(180, int(m.group(1))))
         return default_wait
 
+    def extract_retry_after_from_headers(
+        self,
+        headers: Optional[Mapping[str, str]],
+        err_text: str,
+        default_wait: int,
+    ) -> int:
+        for hdr_name in ("x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after", "Retry-After"):
+            raw_val = _header_ci(headers, hdr_name)
+            if not raw_val:
+                continue
+            val = raw_val.strip()
+            if val.isdigit():
+                return max(1, min(180, int(val)))
+            try:
+                parsed_dt = email.utils.parsedate_to_datetime(val)
+                if parsed_dt is not None:
+                    if parsed_dt.tzinfo is None:
+                        parsed_dt = parsed_dt.replace(tzinfo=dt.timezone.utc)
+                    delta = int((parsed_dt - self.rt.utc_now()).total_seconds())
+                    return max(1, min(180, delta))
+            except (TypeError, ValueError):
+                pass
+        return self.extract_retry_after(err_text, default_wait)
+
     def az_rest(
         self,
         method: str,
@@ -261,55 +298,55 @@ class RunContext:
         body: Optional[Dict[str, Any]] = None,
         attempts: int = 5,
     ) -> Tuple[Any, Optional[str]]:
-        """Call `az rest` with 429/QPU Retry-After, transient 5xx, and RP-cache-lag retries."""
+        """Call Azure ARM REST directly via runtime.http_request with real HTTP Retry-After headers."""
+        token, terr = self.get_arm_token()
+        if not token:
+            return None, terr
+        payload: Optional[bytes] = json.dumps(body).encode("utf-8") if body is not None else None
         last_err = ""
         for i in range(attempts):
-            cmd = ["az", "rest", "--method", method, "--url", url]
-            if body is not None:
-                cmd += ["--headers", "Content-Type=application/json", "--body", json.dumps(body)]
+            headers: Dict[str, str] = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+            }
+            if payload is not None:
+                headers["Content-Type"] = "application/json"
             self.debug(f"{method} {url}")
-            r = self.run_cmd(cmd, timeout=240)
-            if r.returncode == 0:
-                txt = (r.stdout or "").strip()
+            resp = self.rt.http_request(method, url, headers=headers, body=payload, timeout=240)
+            if 200 <= resp.status < 300:
+                txt = (resp.text or "").strip()
                 return (json.loads(txt) if txt else {}), None
-            err = (r.stderr or r.stdout or "").strip()
-            last_err = err
+
+            err = (resp.text or "").strip()
+            last_err = f"HTTP {resp.status}: {err}" if err else f"HTTP {resp.status}"
             err_lower = err.lower()
 
+            # Refresh bearer token once on 401
+            if resp.status == 401 and i < attempts - 1:
+                refreshed, rerr = self.get_arm_token(force_refresh=True)
+                if refreshed:
+                    token = refreshed
+                    continue
+                return None, rerr or last_err
+
             # Retry transient HTTP 400 RP-cache lag after RP registration
-            if "rp not registered" in err_lower and i < attempts - 1:
+            if resp.status == 400 and "rp not registered" in err_lower and i < attempts - 1:
                 wait = 10 * (i + 1)
                 self.heartbeat(f"Transient RP registration cache lag on {method} — retrying in {wait}s")
                 self.rt.sleep(wait)
                 continue
 
-            # Retry 429 / QPU throttling or transient 5xx
-            is_retryable = any(
-                tok in err_lower
-                for tok in (
-                    "429",
-                    "toomanyrequests",
-                    "throttl",
-                    "qpu",
-                    "500",
-                    "502",
-                    "503",
-                    "504",
-                    "serviceunavailable",
-                    "gatewaytimeout",
-                    "temporar",
-                )
-            )
-            if is_retryable and i < attempts - 1:
-                wait = self.extract_retry_after(err, 15 * (i + 1))
+            # Retry 429 / QPU throttling or transient 5xx / transport errors using real HTTP headers
+            if resp.status in (0, 429, 500, 502, 503, 504) and i < attempts - 1:
+                wait = self.extract_retry_after_from_headers(resp.headers, err, 15 * (i + 1))
                 tail = url.split("?")[0].rsplit("/", 1)[-1]
-                self.heartbeat(f"Throttled/transient error on {method} {tail} — retrying in {wait}s")
+                self.heartbeat(f"Throttled/transient HTTP {resp.status} on {method} {tail} — retrying in {wait}s")
                 self.rt.sleep(wait)
                 continue
 
             # Non-retryable client/auth error
-            if any(tok in err for tok in ("AuthorizationFailed", "Forbidden", "403", "BadRequest", "400", "404", "NotFound")):
-                return None, err
+            if resp.status in (400, 401, 403, 404):
+                return None, last_err
             break
         return None, last_err
 
@@ -583,10 +620,10 @@ def parse_args(argv: Sequence[str]) -> Dict[str, Any]:
         )
         raise _CliExit(2)
 
-    if opts["non_interactive"] and not opts["dry_run"] and not opts["skip_disclaimer"]:
+    if opts["non_interactive"] and not opts["skip_disclaimer"]:
         print(
             "ERROR: --non-interactive requires explicit --skip-disclaimer to acknowledge the "
-            "Intellibold services-contract terms (or pass --dry-run for read-only pre-flight).",
+            "Intellibold services-contract terms.",
             file=sys.stderr,
         )
         raise _CliExit(2)
@@ -755,47 +792,72 @@ def validate_byo_dest(
             ),
         }
 
+    role_grant_cmd = (
+        'USER_OID=$(az ad signed-in-user show --query id -o tsv) && '
+        'az role assignment create --assignee-object-id "$USER_OID" '
+        '--assignee-principal-type User '
+        f'--role "{STORAGE_BLOB_DATA_CONTRIBUTOR_ROLE}" '
+        f'--scope "{sa_id}"'
+    )
     exists_data, err = ctx.az_json(
         ["storage", "container", "exists", "--account-name", acct_name, "--name", container, "--auth-mode", "login"],
         allow_fail=True,
     )
     if not exists_data or not exists_data.get("exists"):
-        key_data, _ = ctx.az_json(
-            [
-                "storage",
-                "account",
-                "keys",
-                "list",
-                "--account-name",
-                acct_name,
-                "--resource-group",
-                found["resourceGroup"],
-            ],
-            allow_fail=True,
+        err_lower = (err or "").lower()
+        is_rbac_err = any(
+            tok in err_lower
+            for tok in (
+                "authorizationpermissionmismatch",
+                "authorizationfailure",
+                "403",
+                "forbidden",
+                "required permissions",
+                "rbac",
+            )
         )
-        if key_data and isinstance(key_data, list):
-            key_exists, _ = ctx.az_json(
+        if not is_rbac_err:
+            key_data, _ = ctx.az_json(
                 [
                     "storage",
-                    "container",
-                    "exists",
+                    "account",
+                    "keys",
+                    "list",
                     "--account-name",
                     acct_name,
-                    "--name",
-                    container,
-                    "--account-key",
-                    key_data[0]["value"],
+                    "--resource-group",
+                    found["resourceGroup"],
                 ],
                 allow_fail=True,
             )
-            if key_exists and key_exists.get("exists"):
-                return {
-                    "ok": False,
-                    "error": (
-                        f"Container '{container}' exists in '{acct_name}', but your signed-in identity lacks "
-                        "data-plane 'Storage Blob Data Contributor' RBAC (required for --auth-mode login)."
-                    ),
-                }
+            if key_data and isinstance(key_data, list):
+                key_exists, _ = ctx.az_json(
+                    [
+                        "storage",
+                        "container",
+                        "exists",
+                        "--account-name",
+                        acct_name,
+                        "--name",
+                        container,
+                        "--account-key",
+                        key_data[0]["value"],
+                    ],
+                    allow_fail=True,
+                )
+                if key_exists and key_exists.get("exists"):
+                    is_rbac_err = True
+        if is_rbac_err:
+            return {
+                "ok": False,
+                "missing_data_plane_rbac": True,
+                "role_grant_cmd": role_grant_cmd,
+                "error": (
+                    f"Signed-in identity lacks data-plane '{STORAGE_BLOB_DATA_CONTRIBUTOR_ROLE}' RBAC on "
+                    f"storage account '{acct_name}' (container '{container}', required for --auth-mode login). "
+                    f"Have a Customer admin run:\n  {role_grant_cmd}"
+                ),
+            }
         return {
             "ok": False,
             "error": (
@@ -1009,31 +1071,11 @@ def ensure_export_definition(
         return None, err
 
     principal_id = ((resp or {}).get("identity") or {}).get("principalId")
-    rbac_note = "none"
-    if principal_id:
-        role_resp, role_err = ctx.az_json(
-            [
-                "role",
-                "assignment",
-                "create",
-                "--assignee-object-id",
-                principal_id,
-                "--assignee-principal-type",
-                "ServicePrincipal",
-                "--role",
-                STORAGE_BLOB_DATA_CONTRIBUTOR_ROLE,
-                "--scope",
-                dest_ctx["resource_id"],
-            ],
-            allow_fail=True,
-        )
-        if role_resp:
-            rbac_note = f"assigned {STORAGE_BLOB_DATA_CONTRIBUTOR_ROLE} to managed identity {principal_id}"
-            ctx.rt.sleep(15)
-        elif "RoleAssignmentExists" in (role_err or ""):
-            rbac_note = f"managed identity {principal_id} already has {STORAGE_BLOB_DATA_CONTRIBUTOR_ROLE}"
-        else:
-            rbac_note = f"could not assign RBAC to {principal_id} ({(role_err or '')[:160]}) — relying on ARM auto-grant"
+    rbac_note = (
+        f"managed identity {principal_id} (zero IAM mutations performed)"
+        if principal_id
+        else "none"
+    )
     return {"export": resp, "principal_id": principal_id, "rbac_note": rbac_note}, None
 
 
@@ -1100,15 +1142,34 @@ def poll_export_run_history(
     return by_ym, None
 
 
+def _is_non_bool_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _to_run_relative_path(blob_name: str, run_prefix: str, container: str = "") -> str:
+    path = blob_name.lstrip("/")
+    if container and path.startswith(f"{container}/"):
+        path = path[len(container) + 1 :]
+    norm_prefix = run_prefix.strip("/")
+    if norm_prefix and path.startswith(f"{norm_prefix}/"):
+        path = path[len(norm_prefix) + 1 :]
+    return path
+
+
 def inspect_azure_export_manifest(
     ctx: RunContext,
     dest_ctx: Mapping[str, Any],
     root_folder_path: str,
+    run_prefix: str,
     export_name: str,
     ym_str: str,
     run_result: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    """Locate Azure's native manifest.json and index blobs with zero-download content_md5."""
+    """Locate Azure's native manifest.json and index blobs with zero-download content_md5.
+
+    Returns ``ok: False`` if the native manifest is missing, unreadable, or lacks ``dataRowCount``
+    so the month is marked failed/retryable rather than misclassified as EmptyData.
+    """
     s_compact = str(run_result["start"]).replace("-", "")
     e_compact = str(run_result["end"]).replace("-", "")
     period_prefix = f"{root_folder_path}/{export_name}/{s_compact}-{e_compact}/"
@@ -1128,71 +1189,113 @@ def inspect_azure_export_manifest(
             manifest_blobs.sort(key=lambda b: (b.get("properties") or {}).get("lastModified", ""), reverse=True)
             chosen_manifest = manifest_blobs[0]["name"]
 
+    if not chosen_manifest:
+        return {
+            "ok": False,
+            "error": f"Native Azure export manifest.json not found under {period_prefix}",
+            "files": [],
+            "total_bytes": 0,
+            "total_rows": 0,
+            "native_manifest_path": None,
+        }
+
+    raw, err = blob_download_bytes(ctx, dest_ctx, chosen_manifest)
+    if err or not raw:
+        return {
+            "ok": False,
+            "error": f"Unable to download native export manifest {chosen_manifest}: {err or 'empty body'}",
+            "files": [],
+            "total_bytes": 0,
+            "total_rows": 0,
+            "native_manifest_path": chosen_manifest,
+        }
+
+    try:
+        native_manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return {
+            "ok": False,
+            "error": f"Unreadable native export manifest {chosen_manifest}: {exc}",
+            "files": [],
+            "total_bytes": 0,
+            "total_rows": 0,
+            "native_manifest_path": chosen_manifest,
+        }
+
+    if not isinstance(native_manifest, Mapping):
+        return {
+            "ok": False,
+            "error": f"Native export manifest {chosen_manifest} is not a JSON object",
+            "files": [],
+            "total_bytes": 0,
+            "total_rows": 0,
+            "native_manifest_path": chosen_manifest,
+        }
+
     files: List[Dict[str, Any]] = []
     total_rows = 0
     saw_row_count = False
     total_bytes = 0
-    native_manifest: Optional[Dict[str, Any]] = None
+    container_name = str(dest_ctx.get("container") or "")
+    rel_manifest_path = _to_run_relative_path(chosen_manifest, run_prefix, container_name)
 
-    if chosen_manifest:
-        raw, err = blob_download_bytes(ctx, dest_ctx, chosen_manifest)
-        if raw and not err:
-            native_manifest = json.loads(raw.decode("utf-8"))
-            for entry in native_manifest.get("blobs", []):
-                bpath = (entry.get("blobName") or entry.get("blobPath") or "").lstrip("/")
-                bbytes = int(entry.get("byteCount") or 0)
-                brows = entry.get("dataRowCount")
-                bshow, _ = blob_show(ctx, dest_ctx, bpath)
-                md5 = (((bshow or {}).get("properties") or {}).get("contentSettings") or {}).get("contentMd5")
-                etag = ((bshow or {}).get("properties") or {}).get("etag")
-                checksum = (
-                    {"algorithm": "content_md5", "value": md5}
-                    if md5
-                    else {"algorithm": "etag", "value": (etag or "unavailable").strip('"') or "unavailable"}
-                )
-                files.append(
-                    {
-                        "path": bpath,
-                        "period": ym_str,
-                        "bytes": bbytes,
-                        "row_count": brows if isinstance(brows, int) else None,
-                        "checksum": checksum,
-                        "azure_manifest_path": chosen_manifest,
-                    }
-                )
-                total_bytes += bbytes
-                if isinstance(brows, int):
-                    total_rows += brows
-                    saw_row_count = True
-            if not saw_row_count and isinstance(native_manifest.get("dataRowCount"), int):
-                total_rows = int(native_manifest["dataRowCount"])
-    else:
-        data_blobs = [b for b in blobs if str(b.get("name", "")).endswith((".parquet", ".csv", ".csv.gz"))]
-        for b in data_blobs:
-            props = b.get("properties") or {}
-            bbytes = int(props.get("contentLength") or 0)
-            md5 = (props.get("contentSettings") or {}).get("contentMd5")
-            etag = (props.get("etag") or "unavailable").strip('"') or "unavailable"
-            files.append(
-                {
-                    "path": b["name"],
-                    "period": ym_str,
-                    "bytes": bbytes,
-                    "row_count": None,
-                    "checksum": {"algorithm": "content_md5", "value": md5}
-                    if md5
-                    else {"algorithm": "etag", "value": etag},
-                }
-            )
-            total_bytes += bbytes
+    for entry in native_manifest.get("blobs", []):
+        if not isinstance(entry, Mapping):
+            continue
+        raw_bpath = (entry.get("blobName") or entry.get("blobPath") or "").lstrip("/")
+        if container_name and raw_bpath.startswith(f"{container_name}/"):
+            container_bpath = raw_bpath[len(container_name) + 1 :]
+        else:
+            container_bpath = raw_bpath
+        rel_bpath = _to_run_relative_path(raw_bpath, run_prefix, container_name)
+        bbytes = int(entry.get("byteCount") or 0)
+        brows = entry.get("dataRowCount")
+        bshow, _ = blob_show(ctx, dest_ctx, container_bpath)
+        md5 = (((bshow or {}).get("properties") or {}).get("contentSettings") or {}).get("contentMd5")
+        etag = ((bshow or {}).get("properties") or {}).get("etag")
+        checksum = (
+            {"algorithm": "content_md5", "value": md5}
+            if md5
+            else {"algorithm": "etag", "value": (etag or "unavailable").strip('"') or "unavailable"}
+        )
+        files.append(
+            {
+                "path": rel_bpath,
+                "period": ym_str,
+                "bytes": bbytes,
+                "row_count": brows if _is_non_bool_int(brows) else None,
+                "checksum": checksum,
+                "azure_manifest_path": rel_manifest_path,
+            }
+        )
+        total_bytes += bbytes
+        if _is_non_bool_int(brows):
+            total_rows += brows
+            saw_row_count = True
+
+    top_rows = native_manifest.get("dataRowCount")
+    if not saw_row_count and _is_non_bool_int(top_rows):
+        total_rows = int(top_rows)
+        saw_row_count = True
+
+    if not saw_row_count:
+        return {
+            "ok": False,
+            "error": f"Native export manifest {chosen_manifest} lacks dataRowCount",
+            "files": [],
+            "total_bytes": 0,
+            "total_rows": 0,
+            "native_manifest_path": chosen_manifest,
+        }
 
     return {
+        "ok": True,
         "files": files,
         "total_bytes": total_bytes,
-        "total_rows": total_rows if files else 0,
-        "native_manifest_path": chosen_manifest,
-        "native_manifest_version": (native_manifest or {}).get("manifestVersion"),
-        "native_data_version": ((native_manifest or {}).get("exportConfig") or {}).get("dataVersion"),
+        "total_rows": total_rows,
+        "native_manifest_path": rel_manifest_path,
+        "native_manifest_version": native_manifest.get("manifestVersion"),
+        "native_data_version": (native_manifest.get("exportConfig") or {}).get("dataVersion"),
     }
 
 
@@ -1296,16 +1399,16 @@ def collect_commitments(
             gz.write((json.dumps(rec) + "\n").encode("utf-8"))
     inv_bytes = buf.getvalue()
     inv_sha = hashlib.sha256(inv_bytes).hexdigest()
-    rel_inv = f"{run_prefix}/datasets/commitment_inventory/commitment_inventory.jsonl.gz"
+    as_of_month = window["today_utc"].strftime("%Y-%m")
+    rel_inv = "datasets/commitment_inventory/commitment_inventory.jsonl.gz"
 
     if dest_ctx is not None:
-        blob_upload_bytes(ctx, dest_ctx, rel_inv, inv_bytes, "application/gzip")
+        blob_upload_bytes(ctx, dest_ctx, f"{run_prefix}/{rel_inv}", inv_bytes, "application/gzip")
     else:
         local_p = os.path.join(local_out_dir, "datasets", "commitment_inventory", "commitment_inventory.jsonl.gz")
         os.makedirs(os.path.dirname(local_p), exist_ok=True)
         with open(local_p, "wb") as f:
             f.write(inv_bytes)
-        rel_inv = "datasets/commitment_inventory/commitment_inventory.jsonl.gz"
 
     datasets.append(
         {
@@ -1327,7 +1430,7 @@ def collect_commitments(
             "files": [
                 {
                     "path": rel_inv,
-                    "period": None,
+                    "period": as_of_month,
                     "bytes": len(inv_bytes),
                     "row_count": len(inv_records),
                     "checksum": {"algorithm": "sha256", "value": inv_sha},
@@ -1426,15 +1529,14 @@ def collect_commitments(
     w.writerows(util_rows)
     util_bytes = gzip.compress(csv_buf.getvalue().encode("utf-8"), mtime=0)
     util_sha = hashlib.sha256(util_bytes).hexdigest()
-    rel_util = f"{run_prefix}/datasets/commitment_utilization/commitment_utilization.csv.gz"
+    rel_util = "datasets/commitment_utilization/commitment_utilization.csv.gz"
     if dest_ctx is not None:
-        blob_upload_bytes(ctx, dest_ctx, rel_util, util_bytes, "application/gzip")
+        blob_upload_bytes(ctx, dest_ctx, f"{run_prefix}/{rel_util}", util_bytes, "application/gzip")
     else:
         local_p = os.path.join(local_out_dir, "datasets", "commitment_utilization", "commitment_utilization.csv.gz")
         os.makedirs(os.path.dirname(local_p), exist_ok=True)
         with open(local_p, "wb") as f:
             f.write(util_bytes)
-        rel_util = "datasets/commitment_utilization/commitment_utilization.csv.gz"
 
     if not ro_items and not spo_items and not rbac_missing:
         util_status = "no_data"
@@ -1463,7 +1565,7 @@ def collect_commitments(
             "files": [
                 {
                     "path": rel_util,
-                    "period": None,
+                    "period": as_of_month,
                     "bytes": len(util_bytes),
                     "row_count": len(util_rows),
                     "checksum": {"algorithm": "sha256", "value": util_sha},
@@ -1486,10 +1588,9 @@ def run_direct_cost_details_month(
     local_out_dir: str,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     s_date, e_date = month_bounds(ym_str, today_utc)
-    tok_data, terr = ctx.az_json(["account", "get-access-token", "--resource", ARM_BASE], allow_fail=True)
-    if not tok_data or not tok_data.get("accessToken"):
-        return None, f"Failed to acquire ARM access token: {terr}"
-    token = tok_data["accessToken"]
+    token, terr = ctx.get_arm_token()
+    if not token:
+        return None, terr
     url = f"{ARM_BASE}{scope}/providers/Microsoft.CostManagement/generateCostDetailsReport?api-version={EXPORTS_API_VERSION}"
     payload = json.dumps({"metric": metric, "timePeriod": {"start": s_date, "end": e_date}}).encode("utf-8")
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
@@ -2380,13 +2481,7 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
                         cp_q[ym] = trig
                         ctx.log(f"    queued {ds_name} [{ym}]")
                     else:
-                        cp_done[ym] = {
-                            "status": "TriggerFailed",
-                            "error": trig["error"],
-                            "files": [],
-                            "total_bytes": 0,
-                            "total_rows": 0,
-                        }
+                        # Never checkpoint failed triggers in completed so --resume retries them
                         ctx.log(f"    FAILED {ds_name} [{ym}]: TriggerFailed — {trig['error'][:220]}")
                     ctx.rt.sleep(2)
             save_checkpoint()
@@ -2445,37 +2540,43 @@ def _run_collector(argv: Sequence[str], runtime: Any) -> int:
                         st = run["status"]
                         if st == "Completed":
                             inspected = inspect_azure_export_manifest(
-                                ctx, dest_ctx, root_folder, exp_name, ym, run
+                                ctx, dest_ctx, root_folder, run_prefix, exp_name, ym, run
                             )
-                            eff_status = "EmptyData" if inspected["total_rows"] == 0 else "Completed"
-                            cp_done[ym] = {
-                                "status": eff_status,
-                                "files": inspected["files"],
-                                "total_bytes": inspected["total_bytes"],
-                                "total_rows": inspected["total_rows"],
-                            }
-                            cp_q.pop(ym, None)
-                            changed = True
-                            ctx.log(
-                                f"    done {ds_name} [{ym}]: {eff_status} — {len(inspected['files'])} file(s), "
-                                f"{inspected['total_rows']} rows, {inspected['total_bytes']} bytes"
-                            )
+                            if not inspected.get("ok"):
+                                # Unreadable native manifest or missing dataRowCount: failed/retryable, never EmptyData
+                                cp_q.pop(ym, None)
+                                changed = True
+                                ctx.log(
+                                    f"    FAILED {ds_name} [{ym}]: {inspected.get('error', 'manifest unreadable')} "
+                                    "(not checkpointed; retryable via --resume)"
+                                )
+                            else:
+                                eff_status = "EmptyData" if inspected["total_rows"] == 0 else "Completed"
+                                cp_done[ym] = {
+                                    "status": eff_status,
+                                    "files": inspected["files"],
+                                    "total_bytes": inspected["total_bytes"],
+                                    "total_rows": inspected["total_rows"],
+                                }
+                                cp_q.pop(ym, None)
+                                changed = True
+                                ctx.log(
+                                    f"    done {ds_name} [{ym}]: {eff_status} — {len(inspected['files'])} file(s), "
+                                    f"{inspected['total_rows']} rows, {inspected['total_bytes']} bytes"
+                                )
                         elif st in ("NewDataNotAvailable", "DataNotAvailable"):
                             cp_done[ym] = {"status": st, "files": [], "total_bytes": 0, "total_rows": 0}
                             cp_q.pop(ym, None)
                             changed = True
                             ctx.log(f"    empty {ds_name} [{ym}]: {st} (zero rows)")
                         elif st in ("Failed", "Timeout"):
-                            cp_done[ym] = {
-                                "status": st,
-                                "error": run.get("error"),
-                                "files": [],
-                                "total_bytes": 0,
-                                "total_rows": 0,
-                            }
+                            # Never checkpoint Failed/Timeout months in completed so --resume retries them
                             cp_q.pop(ym, None)
                             changed = True
-                            ctx.log(f"    FAILED {ds_name} [{ym}]: {st} — {str(run.get('error', ''))[:200]}")
+                            ctx.log(
+                                f"    FAILED {ds_name} [{ym}]: {st} — {str(run.get('error', ''))[:200]} "
+                                "(not checkpointed; retryable via --resume)"
+                            )
                         else:
                             # Non-terminal states include Queued, InProgress, DataCopying, DataReady
                             pending_total += 1

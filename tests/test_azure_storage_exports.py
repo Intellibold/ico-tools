@@ -17,7 +17,7 @@ from tests.azure_fakes import (
     FakeAzureBackend,
     run_azure_main,
 )
-from tests.harness import CmdResult, assert_valid_manifest_v2
+from tests.harness import CmdResult, HttpResponse, assert_valid_manifest_v2
 
 
 def _read_staged_json(backend: FakeAzureBackend, run_id: str, filename: str) -> Dict[str, Any]:
@@ -493,6 +493,259 @@ class AzureStorageExportProtocolTest(unittest.TestCase):
         manifest = _read_staged_json(backend, run_id, "manifest.json")
         assert_valid_manifest_v2(manifest)
         self.assertIn(manifest["status"], ("partial", "blocked"))
+
+    def test_storage_exports_never_invoke_az_role_assignment_create(self) -> None:
+        backend = FakeAzureBackend()
+        rt = backend.make_runtime()
+        rc, _, err = run_azure_main(
+            [
+                "--dest",
+                DEST_URI,
+                "--months",
+                "1",
+                "--price-sheet-months",
+                "none",
+                "--run-id",
+                "run-no-iam-mutate",
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+            ],
+            rt,
+        )
+        self.assertEqual(rc, 0, err)
+        for call in rt.cmd_calls:
+            self.assertFalse(
+                len(call.cmd) >= 4 and call.cmd[:4] == ("az", "role", "assignment", "create"),
+                f"Collector must never run az role assignment create: {call.cmd}",
+            )
+
+    def test_429_http_retry_after_header_is_honoured_via_http_request(self) -> None:
+        run_attempts = {"count": 0}
+
+        def run_hook(exp_name: str, ym: str, body: Dict[str, Any]) -> Optional[HttpResponse]:
+            if "actual" in exp_name:
+                run_attempts["count"] += 1
+                if run_attempts["count"] == 1:
+                    # Body intentionally has NO retry-after number; only the HTTP header carries it
+                    return HttpResponse(
+                        429,
+                        b'{"error":{"code":"TooManyRequests","message":"Rate limited"}}',
+                        {"Retry-After": "23"},
+                    )
+            return None
+
+        backend = FakeAzureBackend(export_run_hook=run_hook)
+        rt = backend.make_runtime()
+        run_id = "run-http-retry-after"
+        rc, _, err = run_azure_main(
+            [
+                "--dest",
+                DEST_URI,
+                "--months",
+                "1",
+                "--price-sheet-months",
+                "none",
+                "--run-id",
+                run_id,
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+            ],
+            rt,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertIn(23.0, rt.sleep_calls)
+        export_http_calls = [c for c in rt.http_calls if "/providers/Microsoft.CostManagement/exports/" in c.url]
+        self.assertTrue(export_http_calls, "Expected Cost Management export calls to go through runtime.http_request")
+        self.assertTrue(
+            any(
+                (c.headers or {}).get("Authorization", "").startswith("Bearer ")
+                for c in export_http_calls
+            )
+        )
+
+    def test_failed_timeout_and_trigger_failed_months_not_checkpointed_and_retried_on_resume(self) -> None:
+        trigger_fail_once = {"done": False}
+
+        def run_hook(exp_name: str, ym: str, body: Dict[str, Any]) -> Optional[HttpResponse]:
+            if "actual" in exp_name and ym == "2026-09" and not trigger_fail_once["done"]:
+                trigger_fail_once["done"] = True
+                return HttpResponse(400, b'{"error":{"code":"BadRequest","message":"Transient trigger failure"}}')
+            return None
+
+        backend = FakeAzureBackend(
+            export_run_hook=run_hook,
+            failed_months=["2026-10"],
+            timeout_months=["2026-11"],
+        )
+        rt1 = backend.make_runtime()
+        run_id = "run-retry-failures"
+        rc1, _, err1 = run_azure_main(
+            [
+                "--dest",
+                DEST_URI,
+                "--months",
+                "3",
+                "--price-sheet-months",
+                "none",
+                "--run-id",
+                run_id,
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+            ],
+            rt1,
+        )
+        self.assertEqual(rc1, 0, err1)
+        cp = _read_staged_json(backend, run_id, "checkpoint.json")
+        actual_done = cp["completed"].get("usage_actual", {})
+        for failed_ym in ("2026-09", "2026-10", "2026-11"):
+            self.assertNotIn(
+                failed_ym,
+                actual_done,
+                f"Failed/timed-out month {failed_ym} must NEVER be checkpointed in completed",
+            )
+        m1 = _read_staged_json(backend, run_id, "manifest.json")
+        assert_valid_manifest_v2(m1)
+        self.assertEqual(m1["status"], "partial")
+        actual_gaps = [g for g in m1["coverage_gaps"] if g["dataset"] == "usage_actual"]
+        self.assertTrue(actual_gaps)
+        self.assertEqual(sorted(actual_gaps[0]["missing_months"]), ["2026-09", "2026-10", "2026-11"])
+
+        # Clear transient backend failures and resume: all 3 months must be retried and complete
+        backend.failed_months.clear()
+        backend.timeout_months.clear()
+        rt2 = backend.make_runtime()
+        rc2, _, err2 = run_azure_main(
+            [
+                "--resume",
+                f"{DEST_URI}/{run_id}",
+                "--months",
+                "3",
+                "--price-sheet-months",
+                "none",
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+            ],
+            rt2,
+        )
+        self.assertEqual(rc2, 0, err2)
+        m2 = _read_staged_json(backend, run_id, "manifest.json")
+        assert_valid_manifest_v2(m2)
+        self.assertEqual(m2["status"], "complete")
+        self.assertEqual(m2["actual_coverage"]["covered_months"], ["2026-09", "2026-10", "2026-11"])
+
+    def test_unreadable_or_missing_row_count_native_manifest_is_failed_retryable_never_empty_data(self) -> None:
+        backend = FakeAzureBackend(
+            corrupt_manifest_months=["2026-09"],
+            missing_row_count_months=["2026-10"],
+        )
+        rt1 = backend.make_runtime()
+        run_id = "run-bad-native-manifest"
+        rc1, _, err1 = run_azure_main(
+            [
+                "--dest",
+                DEST_URI,
+                "--months",
+                "3",
+                "--price-sheet-months",
+                "none",
+                "--run-id",
+                run_id,
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+            ],
+            rt1,
+        )
+        self.assertEqual(rc1, 0, err1)
+        cp = _read_staged_json(backend, run_id, "checkpoint.json")
+        actual_done = cp["completed"].get("usage_actual", {})
+        self.assertNotIn("2026-09", actual_done)
+        self.assertNotIn("2026-10", actual_done)
+        self.assertIn("2026-11", actual_done)
+
+        m1 = _read_staged_json(backend, run_id, "manifest.json")
+        assert_valid_manifest_v2(m1)
+        self.assertEqual(m1["status"], "partial")
+        lim_codes = {lim["code"] for lim in m1["limitations"]}
+        self.assertNotIn("AZURE_PRE_INCEPTION_EMPTY_MONTHS", lim_codes)
+        actual_ds = next(d for d in m1["datasets"] if d["name"] == "usage_actual")
+        self.assertEqual(actual_ds["status"], "partial")
+        actual_gaps = [g for g in m1["coverage_gaps"] if g["dataset"] == "usage_actual"]
+        self.assertEqual(sorted(actual_gaps[0]["missing_months"]), ["2026-09", "2026-10"])
+        self.assertTrue(actual_gaps[0]["backfillable"])
+
+        # Fix manifests on backend and --resume: must retry and succeed
+        backend.corrupt_manifest_months.clear()
+        backend.missing_row_count_months.clear()
+        rt2 = backend.make_runtime()
+        rc2, _, err2 = run_azure_main(
+            [
+                "--resume",
+                f"{DEST_URI}/{run_id}",
+                "--months",
+                "3",
+                "--price-sheet-months",
+                "none",
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+            ],
+            rt2,
+        )
+        self.assertEqual(rc2, 0, err2)
+        m2 = _read_staged_json(backend, run_id, "manifest.json")
+        assert_valid_manifest_v2(m2)
+        self.assertEqual(m2["status"], "complete")
+        self.assertEqual(m2["actual_coverage"]["covered_months"], ["2026-09", "2026-10", "2026-11"])
+
+    def test_manifest_file_paths_are_run_relative_and_snapshot_periods_are_as_of_month(self) -> None:
+        backend = FakeAzureBackend()
+        rt = backend.make_runtime()
+        prefix = "custom-prefix/sub"
+        run_id = "run-relpath-01"
+        dest_with_prefix = f"{DEST_URI}/{prefix}"
+        rc, _, err = run_azure_main(
+            [
+                "--dest",
+                dest_with_prefix,
+                "--months",
+                "1",
+                "--price-sheet-months",
+                "none",
+                "--run-id",
+                run_id,
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+            ],
+            rt,
+        )
+        self.assertEqual(rc, 0, err)
+        manifest = json.loads(backend.blobs[f"{prefix}/{run_id}/manifest.json"].decode("utf-8"))
+        assert_valid_manifest_v2(manifest)
+        for ds in manifest["datasets"]:
+            for fobj in ds["files"]:
+                self.assertTrue(
+                    fobj["path"].startswith("datasets/"),
+                    f"Dataset {ds['name']} file path must be run-relative (start with 'datasets/'), got {fobj['path']!r}",
+                )
+                self.assertNotIn(prefix, fobj["path"])
+                self.assertNotIn(run_id, fobj["path"])
+                self.assertIsNotNone(
+                    fobj["period"],
+                    f"Dataset {ds['name']} file period must not be None (expected YYYY-MM)",
+                )
+                self.assertRegex(fobj["period"], r"^\d{4}-(0[1-9]|1[0-2])$")
+                # Confirm the staged blob actually exists at <prefix>/<run_id>/<path>
+                self.assertIn(f"{prefix}/{run_id}/{fobj['path']}", backend.blobs)
+        inv = next(d for d in manifest["datasets"] if d["name"] == "commitment_inventory")
+        self.assertEqual(inv["files"][0]["period"], "2026-12")
+        util = next(d for d in manifest["datasets"] if d["name"] == "commitment_utilization")
+        self.assertEqual(util["files"][0]["period"], "2026-12")
 
 
 if __name__ == "__main__":

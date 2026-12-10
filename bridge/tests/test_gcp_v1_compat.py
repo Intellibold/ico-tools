@@ -97,6 +97,51 @@ def _gcp_dataset_entry(
     }
 
 
+LEGACY_GCP_V1_COLUMNS = [
+    "sku_id",
+    "billing_account_id",
+    "project_name",
+    "project_id",
+    "project_number",
+    "project_hierarchy",
+    "service_description",
+    "service_id",
+    "sku_description",
+    "currency",
+    "cost_type",
+    "usage_start_time",
+    "usage_end_time",
+    "usage_amount",
+    "usage_unit",
+    "cost_brl",
+    "conversion_rate",
+    "cost_usd",
+    "month_start",
+    "year_start",
+    "day_start",
+    "month_end",
+    "year_end",
+    "day_end",
+    "billing_period_start",
+    "billing_period_end",
+    "total_credits",
+    "credit_type",
+    "credit_id",
+    "credit_name",
+    "credit_full_name",
+]
+
+GCP_SIDECAR_COLUMNS = [
+    "row_index",
+    "invoice_month",
+    "cost_exact",
+    "total_credits_exact",
+    "net_cost_exact",
+    "cost_at_list_exact",
+    "is_month_complete",
+]
+
+
 def test_gcp_invoice_month_filtering_exact_decimals_and_brl_gating(tmp_path: Path) -> None:
     """GCP bridge filters by invoice.month (keeping Pacific-cutoff rows), uses DECIMAL(38,9) *_exact,
     gates cost_brl strictly to currency='BRL', and warns loudly on non-BRL currencies."""
@@ -192,38 +237,60 @@ def test_gcp_invoice_month_filtering_exact_decimals_and_brl_gating(tmp_path: Pat
 
     result = run_bridge(m_path, out_dir)
     assert result.hyperscaler == "gcp"
-    assert len(result.outputs) == 1
-    out_art = result.outputs[0]
+    assert len(result.outputs) == 2
+    by_role = {a.role: a for a in result.outputs}
+    out_art = by_role["usage_v1_compat"]
+    sidecar_art = by_role["usage_v1_exact_sidecar"]
     assert out_art.path.name == "gcp_usage_v1_compat.csv"
+    assert sidecar_art.path.name == "gcp_usage_v1_exact_sidecar.csv"
+    assert sidecar_art.path.parent == out_art.path.parent
     assert out_art.row_count == 2  # Row 3 (202502) excluded; Pacific-cutoff Row 1 kept!
+    assert out_art.column_count == 31
+    assert sidecar_art.row_count == 2
+    assert sidecar_art.column_count == 7
 
     with out_art.path.open("r", encoding="utf-8", newline="") as fh:
-        rows = list(csv.DictReader(fh))
+        reader = csv.DictReader(fh)
+        assert reader.fieldnames == LEGACY_GCP_V1_COLUMNS
+        rows = list(reader)
+
+    with sidecar_art.path.open("r", encoding="utf-8", newline="") as fh:
+        s_reader = csv.DictReader(fh)
+        assert s_reader.fieldnames == GCP_SIDECAR_COLUMNS
+        sidecar_rows = list(s_reader)
 
     assert len(rows) == 2
-    by_sku = {r["sku_id"]: r for r in rows}
-    assert set(by_sku.keys()) == {"0000-0000-0001", "0000-0000-0002"}
+    assert len(sidecar_rows) == 2
+    assert [int(sr["row_index"]) for sr in sidecar_rows] == [1, 2]
 
-    # Row 1: BRL row keeps Pacific-cutoff usage_start_time, exact DECIMAL(38,9), and cost_brl == cost_exact
-    r_brl = by_sku["0000-0000-0001"]
-    assert r_brl["invoice_month"] == "202503"
+    # Join legacy CSV rows and sidecar rows 1-to-1 by row order
+    combined_by_sku = {
+        row["sku_id"]: (row, sidecar_row)
+        for row, sidecar_row in zip(rows, sidecar_rows)
+    }
+    assert set(combined_by_sku.keys()) == {"0000-0000-0001", "0000-0000-0002"}
+
+    # Row 1: BRL row keeps Pacific-cutoff usage_start_time, exact DECIMAL(38,9) in sidecar, and cost_brl == cost_exact
+    r_brl, s_brl = combined_by_sku["0000-0000-0001"]
+    assert s_brl["invoice_month"] == "202503"
     assert r_brl["currency"] == "BRL"
-    assert Decimal(r_brl["cost_exact"]) == Decimal("100.123456789")
+    assert Decimal(s_brl["cost_exact"]) == Decimal("100.123456789")
     assert Decimal(r_brl["cost_brl"]) == Decimal("100.123456789")
-    assert Decimal(r_brl["total_credits_exact"]) == Decimal("-10.123456789")
+    assert Decimal(s_brl["total_credits_exact"]) == Decimal("-10.123456789")
     assert Decimal(r_brl["total_credits"]) == Decimal("-10.123456789")
-    assert Decimal(r_brl["net_cost_exact"]) == Decimal("90.000000000")
-    assert Decimal(r_brl["cost_at_list_exact"]) == Decimal("120.500000000")
+    assert Decimal(s_brl["net_cost_exact"]) == Decimal("90.000000000")
+    assert Decimal(s_brl["cost_at_list_exact"]) == Decimal("120.500000000")
+    assert s_brl["is_month_complete"].lower() == "true"
     assert r_brl["project_hierarchy"] == "env=prod"
     assert r_brl["credit_type"] == "SUSTAINED_USAGE_DISCOUNT"
 
-    # Row 2: USD row MUST have empty/NULL cost_brl and exact cost_exact
-    r_usd = by_sku["0000-0000-0002"]
-    assert r_usd["invoice_month"] == "202503"
+    # Row 2: USD row MUST have empty/NULL cost_brl and exact cost_exact in sidecar
+    r_usd, s_usd = combined_by_sku["0000-0000-0002"]
+    assert s_usd["invoice_month"] == "202503"
     assert r_usd["currency"] == "USD"
     assert r_usd["cost_brl"] == ""
-    assert Decimal(r_usd["cost_exact"]) == Decimal("50.000000001")
-    assert Decimal(r_usd["net_cost_exact"]) == Decimal("50.000000001")
+    assert Decimal(s_usd["cost_exact"]) == Decimal("50.000000001")
+    assert Decimal(s_usd["net_cost_exact"]) == Decimal("50.000000001")
 
     # Loud non-BRL warning emitted
     assert any("USD" in w and "cost_brl" in w for w in result.warnings)
@@ -461,10 +528,21 @@ def test_gcp_incomplete_month_coverage_surfaced_and_excluded_from_pass_fail(tmp_
     assert ct_check.status == "pass"
     assert ct_check.details["excluded_incomplete_months"] == ["202503"]
 
-    with result.outputs[0].path.open("r", encoding="utf-8", newline="") as fh:
-        rows = {r["invoice_month"]: r for r in csv.DictReader(fh)}
-    assert rows["202502"]["is_month_complete"].lower() == "true"
-    assert rows["202503"]["is_month_complete"].lower() == "false"
+    by_role = {a.role: a for a in result.outputs}
+    with by_role["usage_v1_compat"].path.open("r", encoding="utf-8", newline="") as fh:
+        v1_reader = csv.DictReader(fh)
+        assert v1_reader.fieldnames == LEGACY_GCP_V1_COLUMNS
+        v1_rows = list(v1_reader)
+    with by_role["usage_v1_exact_sidecar"].path.open("r", encoding="utf-8", newline="") as fh:
+        s_reader = csv.DictReader(fh)
+        assert s_reader.fieldnames == GCP_SIDECAR_COLUMNS
+        sidecar_rows = list(s_reader)
+    assert len(v1_rows) == len(sidecar_rows) == 2
+    rows_by_month = {sr["invoice_month"]: (vr, sr) for vr, sr in zip(v1_rows, sidecar_rows)}
+    assert rows_by_month["202502"][0]["sku_id"] == "SKU-A"
+    assert rows_by_month["202502"][1]["is_month_complete"].lower() == "true"
+    assert rows_by_month["202503"][0]["sku_id"] == "SKU-B"
+    assert rows_by_month["202503"][1]["is_month_complete"].lower() == "false"
 
     summary = json.loads(result.summary_path.read_text(encoding="utf-8"))
     assert summary["limitations"] == [limitation]

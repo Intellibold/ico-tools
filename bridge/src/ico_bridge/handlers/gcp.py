@@ -16,31 +16,19 @@ import duckdb
 
 from ico_bridge.errors import BridgeIntegrityError, ManifestValidationError, ReconciliationError
 from ico_bridge.handlers import BridgeContext
-from ico_bridge.models import HyperscalerResult, OutputArtifact, ResolvedDataset, TieOutCheck
+from ico_bridge.handlers.sql_helpers import (
+    ZERO,
+    RelationSchema,
+    build_reader_sql,
+    describe_relation,
+    format_decimal_9,
+    quote_ident,
+    quote_str,
+    to_decimal,
+)
+from ico_bridge.models import HyperscalerResult, OutputArtifact, TieOutCheck
 
-_ZERO = Decimal("0")
 _MONTH_TOKEN_RE = re.compile(r"\b(20\d{2})-?(0[1-9]|1[0-2])\b")
-
-
-def _quote_ident(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
-
-
-def _quote_str(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _format_decimal_9(value: Any) -> str:
-    if value is None:
-        return "0.000000000"
-    dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    return f"{dec:.9f}"
-
-
-def _to_decimal(value: Any) -> Decimal:
-    if value is None:
-        return _ZERO
-    return value if isinstance(value, Decimal) else Decimal(str(value))
 
 
 def _norm_yyyymm(month_str: Optional[str]) -> Optional[str]:
@@ -52,85 +40,35 @@ def _norm_yyyymm(month_str: Optional[str]) -> Optional[str]:
     return None
 
 
-def _build_reader_sql(datasets: Sequence[ResolvedDataset]) -> str:
-    by_format: Dict[str, List[str]] = {}
-    for ds in datasets:
-        for rf in ds.files:
-            by_format.setdefault(ds.format, []).append(str(rf.path))
-
-    parts: List[str] = []
-    for fmt, paths in by_format.items():
-        list_literal = "[" + ", ".join(_quote_str(p) for p in paths) + "]"
-        if fmt == "parquet":
-            parts.append(f"SELECT * FROM read_parquet({list_literal}, union_by_name=true)")
-        elif fmt == "csv":
-            parts.append(
-                f"SELECT * FROM read_csv({list_literal}, header=true, union_by_name=true, auto_detect=true)"
-            )
-        elif fmt == "jsonl":
-            parts.append(
-                f"SELECT * FROM read_json_auto({list_literal}, union_by_name=true)"
-            )
-        else:
-            raise ManifestValidationError(f"Unsupported GCP dataset format: {fmt!r}")
-
-    if len(parts) == 1:
-        return f"({parts[0]})"
-    return "(" + " UNION ALL BY NAME ".join(parts) + ")"
-
-
-def _describe_relation(
-    con: duckdb.DuckDBPyConnection,
-    relation_sql: str,
-) -> Dict[str, Tuple[str, str]]:
-    try:
-        rows = con.execute(f"DESCRIBE SELECT * FROM {relation_sql}").fetchall()
-    except duckdb.Error as exc:
-        raise BridgeIntegrityError(f"Failed to inspect GCP input files with DuckDB: {exc}") from exc
-    col_map: Dict[str, Tuple[str, str]] = {}
-    for row in rows:
-        actual_name = str(row[0])
-        duck_type = str(row[1])
-        col_map.setdefault(actual_name.lower(), (actual_name, duck_type))
-    return col_map
-
-
-def _has_struct(col_map: Dict[str, Tuple[str, str]], col: str) -> bool:
-    entry = col_map.get(col.lower())
-    return entry is not None and entry[1].upper().startswith("STRUCT")
-
-
-def _has_list(col_map: Dict[str, Tuple[str, str]], col: str) -> bool:
-    entry = col_map.get(col.lower())
-    return entry is not None and (entry[1].upper().endswith("[]") or "LIST" in entry[1].upper())
-
-
-def _struct_or_flat(
-    col_map: Dict[str, Tuple[str, str]],
+def _sql_expr_for_struct_field_or_alias(
+    schema: RelationSchema,
     struct_col: str,
     field: str,
     flat_aliases: Sequence[str],
     cast_type: str = "VARCHAR",
 ) -> str:
-    if _has_struct(col_map, struct_col):
-        actual = col_map[struct_col.lower()][0]
-        return f"CAST({_quote_ident(actual)}.{_quote_ident(field)} AS {cast_type})"
+    """Return a DuckDB SQL cast expression reading struct_col.field or the first matching flat column alias."""
+    if schema.has_struct(struct_col):
+        actual = schema.actual_name(struct_col)
+        assert actual is not None
+        return f"CAST({quote_ident(actual)}.{quote_ident(field)} AS {cast_type})"
     for alias in flat_aliases:
-        if alias.lower() in col_map:
-            actual = col_map[alias.lower()][0]
-            return f"CAST({_quote_ident(actual)} AS {cast_type})"
+        actual = schema.actual_name(alias)
+        if actual is not None:
+            return f"CAST({quote_ident(actual)} AS {cast_type})"
     return f"CAST(NULL AS {cast_type})"
 
 
-def _flat_col(
-    col_map: Dict[str, Tuple[str, str]],
+def _sql_expr_for_column_alias(
+    schema: RelationSchema,
     aliases: Sequence[str],
     cast_type: str = "VARCHAR",
 ) -> str:
+    """Return a DuckDB SQL cast expression for the first matching flat column alias, or CAST(NULL ...)."""
     for alias in aliases:
-        if alias.lower() in col_map:
-            actual = col_map[alias.lower()][0]
-            return f"CAST({_quote_ident(actual)} AS {cast_type})"
+        actual = schema.actual_name(alias)
+        if actual is not None:
+            return f"CAST({quote_ident(actual)} AS {cast_type})"
     return f"CAST(NULL AS {cast_type})"
 
 
@@ -288,11 +226,19 @@ class GcpBridgeHandler:
         expected_columns: List[str] = list(schema_cfg["columns"])
         expected_col_count = int(schema_cfg["column_count"])
         out_path = ctx.output_dir / str(out_cfg["filename"])
+
+        sidecar_cfg = outputs_spec["usage_v1_exact_sidecar"]
+        sidecar_schema_cfg = spec["target_schemas"][str(sidecar_cfg["target_schema"])]
+        sidecar_columns: List[str] = list(sidecar_schema_cfg["columns"])
+        sidecar_col_count = int(sidecar_schema_cfg["column_count"])
+        sidecar_path = ctx.output_dir / str(sidecar_cfg["filename"])
+
         non_empty_ds = [ds for ds in matching_ds if ds.files]
         profiles_used = tuple(sorted({ds.schema_profile for ds in matching_ds}))
 
         if not non_empty_ds:
             out_path.write_text(",".join(expected_columns) + "\n", encoding="utf-8")
+            sidecar_path.write_text(",".join(sidecar_columns) + "\n", encoding="utf-8")
             for ds in matching_ds:
                 dataset_actions[ds.name] = f"emitted:{out_path.name}"
             outputs.append(
@@ -306,6 +252,17 @@ class GcpBridgeHandler:
                     total_cost="0.000000000",
                 )
             )
+            outputs.append(
+                OutputArtifact(
+                    role="usage_v1_exact_sidecar",
+                    path=sidecar_path,
+                    billing_basis=str(sidecar_cfg["billing_basis"]),
+                    schema_profiles=profiles_used,
+                    row_count=0,
+                    column_count=sidecar_col_count,
+                    total_cost="0.000000000",
+                )
+            )
             return HyperscalerResult(
                 outputs=tuple(outputs),
                 dataset_actions=dataset_actions,
@@ -313,58 +270,73 @@ class GcpBridgeHandler:
                 warnings=tuple(warnings),
             )
 
-        relation_sql = _build_reader_sql(non_empty_ds)
-        col_map = _describe_relation(ctx.con, relation_sql)
+        relation_sql = build_reader_sql(non_empty_ds, hyperscaler="gcp")
+        schema = describe_relation(ctx.con, relation_sql, context="GCP input")
 
         # Require invoice.month / invoice_month and exact DECIMAL(38,9) columns.
-        if _has_struct(col_map, "invoice"):
-            raw_inv_month = f"replace(trim(CAST({_quote_ident(col_map['invoice'][0])}.\"month\" AS VARCHAR)), '-', '')"
-        elif "invoice_month" in col_map:
-            raw_inv_month = f"replace(trim(CAST({_quote_ident(col_map['invoice_month'][0])} AS VARCHAR)), '-', '')"
+        if schema.has_struct("invoice"):
+            inv_col = schema.actual_name("invoice")
+            assert inv_col is not None
+            raw_inv_month = f"replace(trim(CAST({quote_ident(inv_col)}.\"month\" AS VARCHAR)), '-', '')"
+        elif "invoice_month" in schema:
+            inv_col = schema.actual_name("invoice_month")
+            assert inv_col is not None
+            raw_inv_month = f"replace(trim(CAST({quote_ident(inv_col)} AS VARCHAR)), '-', '')"
         else:
             raise ManifestValidationError(
                 "GCP billing dataset is missing required invoice.month / invoice_month column."
             )
 
         for req_exact in ("cost_exact", "total_credits_exact", "net_cost_exact"):
-            if req_exact not in col_map:
+            if req_exact not in schema:
                 raise ManifestValidationError(
                     f"GCP billing dataset is missing required DECIMAL(38,9) column {req_exact!r}."
                 )
 
-        cost_exact_expr = f"CAST({_quote_ident(col_map['cost_exact'][0])} AS DECIMAL(38,9))"
-        credits_exact_expr = f"CAST({_quote_ident(col_map['total_credits_exact'][0])} AS DECIMAL(38,9))"
-        net_exact_expr = f"CAST({_quote_ident(col_map['net_cost_exact'][0])} AS DECIMAL(38,9))"
-        if "cost_at_list_exact" in col_map:
-            list_exact_expr = f"CAST({_quote_ident(col_map['cost_at_list_exact'][0])} AS DECIMAL(38,9))"
+        cost_exact_col = schema.actual_name("cost_exact")
+        credits_exact_col = schema.actual_name("total_credits_exact")
+        net_exact_col = schema.actual_name("net_cost_exact")
+        list_exact_col = schema.actual_name("cost_at_list_exact")
+        assert cost_exact_col is not None and credits_exact_col is not None and net_exact_col is not None
+
+        cost_exact_expr = f"CAST({quote_ident(cost_exact_col)} AS DECIMAL(38,9))"
+        credits_exact_expr = f"CAST({quote_ident(credits_exact_col)} AS DECIMAL(38,9))"
+        net_exact_expr = f"CAST({quote_ident(net_exact_col)} AS DECIMAL(38,9))"
+        if list_exact_col is not None:
+            list_exact_expr = f"CAST({quote_ident(list_exact_col)} AS DECIMAL(38,9))"
         else:
             list_exact_expr = "CAST(NULL AS DECIMAL(38,9))"
 
-        currency_expr = _flat_col(col_map, ("currency",), "VARCHAR")
-        conv_rate_expr = _flat_col(col_map, ("currency_conversion_rate", "conversion_rate"), "DECIMAL(38,9)")
+        currency_expr = _sql_expr_for_column_alias(schema, ("currency",), "VARCHAR")
+        conv_rate_expr = _sql_expr_for_column_alias(
+            schema, ("currency_conversion_rate", "conversion_rate"), "DECIMAL(38,9)"
+        )
 
         # Build invoice.month WHERE filter (strictly by invoice.month, NEVER DATE(usage_start_time)).
         where_clauses = [f"{raw_inv_month} IS NOT NULL", f"{raw_inv_month} != ''"]
         if window_start_ym:
-            where_clauses.append(f"{raw_inv_month} >= {_quote_str(window_start_ym)}")
+            where_clauses.append(f"{raw_inv_month} >= {quote_str(window_start_ym)}")
         if window_end_ym:
-            where_clauses.append(f"{raw_inv_month} <= {_quote_str(window_end_ym)}")
+            where_clauses.append(f"{raw_inv_month} <= {quote_str(window_end_ym)}")
         where_sql = " AND ".join(where_clauses)
 
         # Project hierarchy from project.labels struct list or flat column.
-        if _has_struct(col_map, "project") and "labels" in col_map["project"][1].lower():
-            proj_actual = _quote_ident(col_map["project"][0])
+        project_info = schema.get("project")
+        if project_info is not None and project_info.is_struct and "labels" in project_info.duck_type.lower():
+            proj_actual = quote_ident(project_info.name)
             project_hierarchy_expr = (
                 f"CASE WHEN {proj_actual}.labels IS NULL OR len({proj_actual}.labels) = 0 THEN '' "
                 f"ELSE list_aggr(list_transform({proj_actual}.labels, lambda l: COALESCE(l.\"key\", '') || '=' || COALESCE(l.\"value\", '')), 'string_agg', ' | ') END"
             )
         else:
-            project_hierarchy_expr = _flat_col(col_map, ("project_hierarchy",), "VARCHAR")
+            project_hierarchy_expr = _sql_expr_for_column_alias(schema, ("project_hierarchy",), "VARCHAR")
 
         # Credits metadata fields from nested credits[] array or flat columns.
-        has_credits_array = _has_list(col_map, "credits")
+        has_credits_array = schema.has_list("credits")
         if has_credits_array:
-            cred_actual = _quote_ident(col_map["credits"][0])
+            cred_col = schema.actual_name("credits")
+            assert cred_col is not None
+            cred_actual = quote_ident(cred_col)
             credit_type_expr = (
                 f"list_aggr(list_distinct(list_filter(list_transform({cred_actual}, lambda c: CAST(c.type AS VARCHAR)), lambda x: x IS NOT NULL)), 'string_agg', ', ')"
             )
@@ -378,22 +350,22 @@ class GcpBridgeHandler:
                 f"list_aggr(list_distinct(list_filter(list_transform({cred_actual}, lambda c: CAST(c.full_name AS VARCHAR)), lambda x: x IS NOT NULL)), 'string_agg', ', ')"
             )
         else:
-            credit_type_expr = _flat_col(col_map, ("credit_type", "credit_types"), "VARCHAR")
-            credit_id_expr = _flat_col(col_map, ("credit_id",), "VARCHAR")
-            credit_name_expr = _flat_col(col_map, ("credit_name",), "VARCHAR")
-            credit_full_name_expr = _flat_col(col_map, ("credit_full_name",), "VARCHAR")
+            credit_type_expr = _sql_expr_for_column_alias(schema, ("credit_type", "credit_types"), "VARCHAR")
+            credit_id_expr = _sql_expr_for_column_alias(schema, ("credit_id",), "VARCHAR")
+            credit_name_expr = _sql_expr_for_column_alias(schema, ("credit_name",), "VARCHAR")
+            credit_full_name_expr = _sql_expr_for_column_alias(schema, ("credit_full_name",), "VARCHAR")
 
-        usage_start_expr = _flat_col(col_map, ("usage_start_time",), "TIMESTAMP")
-        usage_end_expr = _flat_col(col_map, ("usage_end_time",), "TIMESTAMP")
+        usage_start_expr = _sql_expr_for_column_alias(schema, ("usage_start_time",), "TIMESTAMP")
+        usage_end_expr = _sql_expr_for_column_alias(schema, ("usage_end_time",), "TIMESTAMP")
 
         if incomplete_months:
-            inc_list = ", ".join(_quote_str(m) for m in sorted(incomplete_months))
+            inc_list = ", ".join(quote_str(m) for m in sorted(incomplete_months))
             is_complete_expr = f"CASE WHEN {raw_inv_month} IN ({inc_list}) THEN FALSE ELSE TRUE END"
         else:
             is_complete_expr = "TRUE"
 
         cost_brl_expr = (
-            f"CASE WHEN upper(trim({currency_expr})) = {_quote_str(brl_code)} "
+            f"CASE WHEN upper(trim({currency_expr})) = {quote_str(brl_code)} "
             f"THEN {cost_exact_expr} ELSE NULL END"
         )
         cost_usd_expr = (
@@ -401,23 +373,24 @@ class GcpBridgeHandler:
             f"THEN CAST({cost_exact_expr} / {conv_rate_expr} AS DECIMAL(38,9)) ELSE NULL END"
         )
 
-        select_sql = f"""
+        staged_select_sql = f"""
 SELECT
-    {_struct_or_flat(col_map, 'sku', 'id', ('sku_id',))} AS sku_id,
-    {_flat_col(col_map, ('billing_account_id',))} AS billing_account_id,
-    {_struct_or_flat(col_map, 'project', 'name', ('project_name',))} AS project_name,
-    {_struct_or_flat(col_map, 'project', 'id', ('project_id',))} AS project_id,
-    {_struct_or_flat(col_map, 'project', 'number', ('project_number',))} AS project_number,
+    row_number() OVER () AS row_index,
+    {_sql_expr_for_struct_field_or_alias(schema, 'sku', 'id', ('sku_id',))} AS sku_id,
+    {_sql_expr_for_column_alias(schema, ('billing_account_id',))} AS billing_account_id,
+    {_sql_expr_for_struct_field_or_alias(schema, 'project', 'name', ('project_name',))} AS project_name,
+    {_sql_expr_for_struct_field_or_alias(schema, 'project', 'id', ('project_id',))} AS project_id,
+    {_sql_expr_for_struct_field_or_alias(schema, 'project', 'number', ('project_number',))} AS project_number,
     {project_hierarchy_expr} AS project_hierarchy,
-    {_struct_or_flat(col_map, 'service', 'description', ('service_description',))} AS service_description,
-    {_struct_or_flat(col_map, 'service', 'id', ('service_id',))} AS service_id,
-    {_struct_or_flat(col_map, 'sku', 'description', ('sku_description',))} AS sku_description,
+    {_sql_expr_for_struct_field_or_alias(schema, 'service', 'description', ('service_description',))} AS service_description,
+    {_sql_expr_for_struct_field_or_alias(schema, 'service', 'id', ('service_id',))} AS service_id,
+    {_sql_expr_for_struct_field_or_alias(schema, 'sku', 'description', ('sku_description',))} AS sku_description,
     {currency_expr} AS currency,
-    {_flat_col(col_map, ('cost_type',))} AS cost_type,
+    {_sql_expr_for_column_alias(schema, ('cost_type',))} AS cost_type,
     {usage_start_expr} AS usage_start_time,
     {usage_end_expr} AS usage_end_time,
-    {_struct_or_flat(col_map, 'usage', 'amount', ('usage_amount',), 'DOUBLE')} AS usage_amount,
-    {_struct_or_flat(col_map, 'usage', 'unit', ('usage_unit',))} AS usage_unit,
+    {_sql_expr_for_struct_field_or_alias(schema, 'usage', 'amount', ('usage_amount',), 'DOUBLE')} AS usage_amount,
+    {_sql_expr_for_struct_field_or_alias(schema, 'usage', 'unit', ('usage_unit',))} AS usage_unit,
     {cost_brl_expr} AS cost_brl,
     {conv_rate_expr} AS conversion_rate,
     {cost_usd_expr} AS cost_usd,
@@ -500,19 +473,21 @@ WHERE {where_sql}
             raise BridgeIntegrityError(f"DuckDB failed computing GCP exact totals: {exc}") from exc
 
         emitted_rows = int(net_row[0]) if net_row and net_row[0] is not None else 0
-        total_cost_dec = _to_decimal(net_row[1] if net_row else None)
-        total_credits_dec = _to_decimal(net_row[2] if net_row else None)
-        total_net_dec = _to_decimal(net_row[3] if net_row else None)
-        net_identity_delta = _to_decimal(net_row[4] if net_row else None)
+        total_cost_dec = to_decimal(net_row[1] if net_row else None)
+        total_credits_dec = to_decimal(net_row[2] if net_row else None)
+        total_net_dec = to_decimal(net_row[3] if net_row else None)
+        net_identity_delta = to_decimal(net_row[4] if net_row else None)
 
-        if net_identity_delta != _ZERO:
+        if net_identity_delta != ZERO:
             raise ReconciliationError(
                 f"GCP net_cost_exact parity failed: SUM(cost_exact + total_credits_exact - net_cost_exact) "
-                f"= {_format_decimal_9(net_identity_delta)} (expected 0.000000000)."
+                f"= {format_decimal_9(net_identity_delta)} (expected 0.000000000)."
             )
 
         if has_credits_array:
-            cred_actual = _quote_ident(col_map["credits"][0])
+            cred_col_name = schema.actual_name("credits")
+            assert cred_col_name is not None
+            cred_actual = quote_ident(cred_col_name)
             try:
                 exploded_row = ctx.con.execute(
                     f"""
@@ -528,13 +503,13 @@ WHERE {where_sql}
             except duckdb.Error as exc:
                 raise BridgeIntegrityError(f"DuckDB failed exploding GCP credits[]: {exc}") from exc
 
-            exploded_credits_dec = _to_decimal(exploded_row[0] if exploded_row else None)
+            exploded_credits_dec = to_decimal(exploded_row[0] if exploded_row else None)
             credits_delta = exploded_credits_dec - total_credits_dec
-            if credits_delta != _ZERO:
+            if credits_delta != ZERO:
                 raise ReconciliationError(
                     f"GCP credits[] explosion parity failed: exploded SUM(CAST(c.amount AS DECIMAL(38,9)))="
-                    f"{_format_decimal_9(exploded_credits_dec)} vs total_credits_exact="
-                    f"{_format_decimal_9(total_credits_dec)} (delta={_format_decimal_9(credits_delta)})."
+                    f"{format_decimal_9(exploded_credits_dec)} vs total_credits_exact="
+                    f"{format_decimal_9(total_credits_dec)} (delta={format_decimal_9(credits_delta)})."
                 )
             tie_out_checks.append(
                 TieOutCheck(
@@ -542,12 +517,12 @@ WHERE {where_sql}
                     status="pass",
                     message=(
                         f"Exploded credits[].amount matches total_credits_exact with 0.000000000 delta "
-                        f"({_format_decimal_9(total_credits_dec)})."
+                        f"({format_decimal_9(total_credits_dec)})."
                     ),
                     details={
-                        "exploded_credits_total": _format_decimal_9(exploded_credits_dec),
-                        "total_credits_exact": _format_decimal_9(total_credits_dec),
-                        "delta": _format_decimal_9(credits_delta),
+                        "exploded_credits_total": format_decimal_9(exploded_credits_dec),
+                        "total_credits_exact": format_decimal_9(total_credits_dec),
+                        "delta": format_decimal_9(credits_delta),
                     },
                 )
             )
@@ -577,10 +552,10 @@ WHERE {where_sql}
             for r in actual_monthly_rows:
                 key = (str(r[0]), str(r[1] or ""))
                 actual_by_key[key] = {
-                    "gross_cost_exact": _to_decimal(r[2]),
-                    "total_credits_exact": _to_decimal(r[3]),
-                    "net_cost_exact": _to_decimal(r[4]),
-                    "cost_at_list_exact": _to_decimal(r[5]) if r[5] is not None else None,
+                    "gross_cost_exact": to_decimal(r[2]),
+                    "total_credits_exact": to_decimal(r[3]),
+                    "net_cost_exact": to_decimal(r[4]),
+                    "cost_at_list_exact": to_decimal(r[5]) if r[5] is not None else None,
                 }
 
             compared_months: List[Dict[str, Any]] = []
@@ -609,17 +584,17 @@ WHERE {where_sql}
                     exp_val = exp.get(field)
                     if exp_val is None:
                         continue
-                    exp_dec = _to_decimal(exp_val)
+                    exp_dec = to_decimal(exp_val)
                     act_dec = actual.get(field)
                     if act_dec is None:
-                        mismatches.append(f"{ym}/{cur} {field}: expected {_format_decimal_9(exp_dec)}, got NULL")
+                        mismatches.append(f"{ym}/{cur} {field}: expected {format_decimal_9(exp_dec)}, got NULL")
                         continue
                     delta = act_dec - exp_dec
-                    month_detail["deltas"][field] = _format_decimal_9(delta)
-                    if delta != _ZERO:
+                    month_detail["deltas"][field] = format_decimal_9(delta)
+                    if delta != ZERO:
                         mismatches.append(
-                            f"{ym}/{cur} {field}: actual={_format_decimal_9(act_dec)} vs "
-                            f"control_total={_format_decimal_9(exp_dec)} (delta={_format_decimal_9(delta)})"
+                            f"{ym}/{cur} {field}: actual={format_decimal_9(act_dec)} vs "
+                            f"control_total={format_decimal_9(exp_dec)} (delta={format_decimal_9(delta)})"
                         )
                 compared_months.append(month_detail)
 
@@ -643,14 +618,26 @@ WHERE {where_sql}
                 )
             )
 
-        # 4. Stream v1-compatible CSV to disk.
-        escaped_out = _quote_str(str(out_path))
+        # 4. Stream drop-in legacy v1 CSV (31 exact columns) + row-aligned exact sidecar CSV.
+        v1_cols_sql = ", ".join(quote_ident(col) for col in expected_columns)
+        sidecar_cols_sql = ", ".join(quote_ident(col) for col in sidecar_columns)
+        escaped_out = quote_str(str(out_path))
+        escaped_sidecar = quote_str(str(sidecar_path))
         try:
-            ctx.con.execute(
-                f"COPY ({select_sql}) TO {escaped_out} (HEADER, FORMAT CSV, NULL '')"
-            )
+            ctx.con.execute(f"CREATE OR REPLACE TEMP TABLE _gcp_v1_staged AS {staged_select_sql}")
+            try:
+                ctx.con.execute(
+                    f"COPY (SELECT {v1_cols_sql} FROM _gcp_v1_staged ORDER BY row_index) "
+                    f"TO {escaped_out} (HEADER, FORMAT CSV, NULL '')"
+                )
+                ctx.con.execute(
+                    f"COPY (SELECT {sidecar_cols_sql} FROM _gcp_v1_staged ORDER BY row_index) "
+                    f"TO {escaped_sidecar} (HEADER, FORMAT CSV, NULL '')"
+                )
+            finally:
+                ctx.con.execute("DROP TABLE IF EXISTS _gcp_v1_staged")
         except duckdb.Error as exc:
-            raise BridgeIntegrityError(f"DuckDB failed writing GCP v1 CSV: {exc}") from exc
+            raise BridgeIntegrityError(f"DuckDB failed writing GCP v1 CSV and exact sidecar: {exc}") from exc
 
         tie_out_checks.append(
             TieOutCheck(
@@ -658,15 +645,15 @@ WHERE {where_sql}
                 status="pass",
                 message=(
                     f"Emitted {emitted_rows} invoice.month-filtered GCP row(s) "
-                    f"(net_cost_exact={_format_decimal_9(total_net_dec)})."
+                    f"(net_cost_exact={format_decimal_9(total_net_dec)})."
                 ),
                 details={
                     "window_start_month": window_start_ym,
                     "window_end_month": window_end_ym,
                     "emitted_rows": emitted_rows,
-                    "gross_cost_exact": _format_decimal_9(total_cost_dec),
-                    "total_credits_exact": _format_decimal_9(total_credits_dec),
-                    "net_cost_exact": _format_decimal_9(total_net_dec),
+                    "gross_cost_exact": format_decimal_9(total_cost_dec),
+                    "total_credits_exact": format_decimal_9(total_credits_dec),
+                    "net_cost_exact": format_decimal_9(total_net_dec),
                 },
             )
         )
@@ -682,7 +669,18 @@ WHERE {where_sql}
                 schema_profiles=profiles_used,
                 row_count=emitted_rows,
                 column_count=expected_col_count,
-                total_cost=_format_decimal_9(total_net_dec),
+                total_cost=format_decimal_9(total_net_dec),
+            )
+        )
+        outputs.append(
+            OutputArtifact(
+                role="usage_v1_exact_sidecar",
+                path=sidecar_path,
+                billing_basis=str(sidecar_cfg["billing_basis"]),
+                schema_profiles=profiles_used,
+                row_count=emitted_rows,
+                column_count=sidecar_col_count,
+                total_cost=format_decimal_9(total_net_dec),
             )
         )
 

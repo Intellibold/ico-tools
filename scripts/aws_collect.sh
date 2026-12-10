@@ -1249,6 +1249,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
         result: Dict[str, Any] = {
             "available_all_months": [],
             "selected_months": {},
+            "incomplete_months": {},
             "total_files": 0,
             "total_bytes": 0,
             "schema_columns": [],
@@ -1298,6 +1299,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                 _, obj_map, _ = self.s3_list_objects_map(bucket, data_part_prefix, region)
 
                 resolved_files: List[Dict[str, Any]] = []
+                missing_files: List[str] = []
                 for rf in raw_files:
                     if rf.startswith("s3://"):
                         _, fkey = _parse_s3_uri(rf)
@@ -1312,13 +1314,19 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                                 "ETag": (hdata.get("ETag") or "").strip('"'),
                             }
                         else:
-                            result["errors"].append(f"Manifest dataFile missing in S3: s3://{bucket}/{fkey}")
+                            msg = f"Manifest dataFile missing in S3: s3://{bucket}/{fkey}"
+                            result["errors"].append(msg)
+                            missing_files.append(fkey)
                             continue
                     resolved_files.append({"key": fkey, "size": meta["Size"], "etag": meta["ETag"]})
 
                 cols = mjson.get("columns") or []
                 if cols and not result["schema_columns"]:
                     result["schema_columns"] = cols
+
+                if not raw_files or missing_files:
+                    result["incomplete_months"][ym] = missing_files or ["CUR 2.0 manifest lists zero dataFiles"]
+                    continue
 
                 result["selected_months"][ym] = {
                     "manifest_key": manifest_key,
@@ -1365,6 +1373,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                 raw_files = mjson.get("reportKeys") or []
                 _, obj_map, _ = self.s3_list_objects_map(bucket, cp, region)
                 resolved_files = []
+                missing_files = []
                 for rf in raw_files:
                     fkey = rf.lstrip("/")
                     meta = obj_map.get(fkey)
@@ -1377,12 +1386,17 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                             }
                         else:
                             result["errors"].append(f"Legacy CUR reportKey missing in S3: s3://{bucket}/{fkey}")
+                            missing_files.append(fkey)
                             continue
                     resolved_files.append({"key": fkey, "size": meta["Size"], "etag": meta["ETag"]})
 
                 cols = mjson.get("columns") or []
                 if cols and not result["schema_columns"]:
                     result["schema_columns"] = cols
+
+                if not raw_files or missing_files:
+                    result["incomplete_months"][ym] = missing_files or ["Legacy CUR manifest lists zero reportKeys"]
+                    continue
 
                 result["selected_months"][ym] = {
                     "manifest_key": manifest_key,
@@ -2259,7 +2273,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                     f.write(raw_bytes)
             return {
                 "path": rel_path,
-                "period": None,
+                "period": window["current_month"],
                 "bytes": len(raw_bytes),
                 "row_count": None,
                 "checksum": {"algorithm": "sha256", "value": local_sha},
@@ -2290,7 +2304,7 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
             schema_profile = "aws.cur2.v1" if selected_export["kind"] == "cur2" else "aws.cur_legacy.v1"
 
             for ym in sorted(part_info["selected_months"].keys()):
-                if ym in checkpoint.get("completed_periods", {}):
+                if ym in checkpoint.get("completed_periods", {}) and checkpoint["completed_periods"][ym]:
                     cached = checkpoint["completed_periods"][ym]
                     self.log(f"  [SKIP via checkpoint] {usage_dataset_name} period={ym} ({len(cached)} file(s))")
                     cur_files_manifest.extend(cached)
@@ -2379,8 +2393,9 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
                     cur_failed_periods.append(ym)
 
             extracted_cur_months = sorted(cur_periods_done)
+            incomplete_cur_months = sorted((part_info.get("incomplete_months") or {}).keys())
             ds_status = "complete"
-            if cur_failed_periods:
+            if cur_failed_periods or incomplete_cur_months:
                 ds_status = "partial" if cur_periods_done else "failed"
             elif not cur_periods_done:
                 ds_status = "no_data"
@@ -2651,6 +2666,14 @@ bash scripts/{TOOL_NAME} --dest "s3://$BUCKET/staging" --months 36
         actual_covered_months = extracted_cur_months
         actual_missing_months = sorted(set(window["month_list"]) - set(actual_covered_months))
         if actual_missing_months and not any(g["dataset"] == usage_dataset_name for g in coverage_gaps):
+            add_limitation(
+                "AWS_CUR_MISSING_MONTHS",
+                "warning",
+                usage_dataset_name,
+                f"CUR extraction is missing {len(actual_missing_months)} requested month(s) "
+                f"({actual_missing_months[0]}..{actual_missing_months[-1]}).",
+                "aws-cur-backfill",
+            )
             coverage_gaps.append(
                 {
                     "dataset": usage_dataset_name,

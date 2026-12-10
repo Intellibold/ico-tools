@@ -414,3 +414,73 @@ def test_aws_manual_discount_compat_warning_and_ce_directional_isolation(tmp_pat
     m_bad_ce = write_manifest(run_dir, make_aws_manifest([bad_ce_ds]))
     with pytest.raises(ManifestValidationError):
         run_bridge(m_bad_ce, tmp_path / "out_bad_ce")
+
+
+def test_aws_anti_double_counting_fails_on_real_violations(tmp_path: Path) -> None:
+    """AWS anti-double-counting checks evaluate real CUR 2.0 invariants and raise
+    ReconciliationError when violated (unblended/net standalone discount mismatch,
+    unbalanced SavingsPlanNegation, or non-zero DiscountedUsage unblended cash)."""
+    rel = "datasets/cur2_usage/BILLING_PERIOD=2025-03/part-000.parquet"
+
+    # Violation 1: EdpDiscount row carries non-zero net_unblended_cost (-10.00) AND net_excl_disc != cash_unblended
+    v1_dir = tmp_path / "run_v1_net_double_count"
+    v1_size = write_parquet_from_sql(
+        v1_dir / rel,
+        """
+        SELECT * FROM (
+            VALUES
+            ('2025-03', 'INV-1', 'Usage', 'USD', 100.00::DOUBLE, 100.00::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE),
+            ('2025-03', 'INV-1', 'EdpDiscount', 'USD', -10.00::DOUBLE, -10.00::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE)
+        ) AS t(
+            billing_period, bill_invoice_id, line_item_line_item_type, line_item_currency_code,
+            line_item_unblended_cost, line_item_net_unblended_cost,
+            reservation_effective_cost, savings_plan_savings_plan_effective_cost
+        )
+        """,
+    )
+    m_v1 = write_manifest(v1_dir, make_aws_manifest([_cur2_dataset_entry(rel, v1_size, row_count=2)]))
+    with pytest.raises(ReconciliationError) as exc1:
+        run_bridge(m_v1, tmp_path / "out_v1")
+    assert "anti-double-count" in str(exc1.value).lower() or "unblended" in str(exc1.value).lower()
+
+    # Violation 2: SavingsPlanCoveredUsage (+25.00) missing offsetting SavingsPlanNegation (-25.00)
+    v2_dir = tmp_path / "run_v2_sp_negation_missing"
+    v2_size = write_parquet_from_sql(
+        v2_dir / rel,
+        """
+        SELECT * FROM (
+            VALUES
+            ('2025-03', 'INV-2', 'SavingsPlanRecurringFee', 'USD', 20.00::DOUBLE, 20.00::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE),
+            ('2025-03', 'INV-2', 'SavingsPlanCoveredUsage', 'USD', 25.00::DOUBLE, 25.00::DOUBLE, 0.0::DOUBLE, 20.00::DOUBLE)
+        ) AS t(
+            billing_period, bill_invoice_id, line_item_line_item_type, line_item_currency_code,
+            line_item_unblended_cost, line_item_net_unblended_cost,
+            reservation_effective_cost, savings_plan_savings_plan_effective_cost
+        )
+        """,
+    )
+    m_v2 = write_manifest(v2_dir, make_aws_manifest([_cur2_dataset_entry(rel, v2_size, row_count=2)]))
+    with pytest.raises(ReconciliationError) as exc2:
+        run_bridge(m_v2, tmp_path / "out_v2")
+    assert "savingsplannegation" in str(exc2.value).lower() or "commitment" in str(exc2.value).lower()
+
+    # Violation 3: DiscountedUsage carries non-zero line_item_unblended_cost (+15.00) alongside RIFee
+    v3_dir = tmp_path / "run_v3_ri_cash_double_count"
+    v3_size = write_parquet_from_sql(
+        v3_dir / rel,
+        """
+        SELECT * FROM (
+            VALUES
+            ('2025-03', 'INV-3', 'RIFee', 'USD', 30.00::DOUBLE, 30.00::DOUBLE, 0.0::DOUBLE, 0.0::DOUBLE),
+            ('2025-03', 'INV-3', 'DiscountedUsage', 'USD', 15.00::DOUBLE, 15.00::DOUBLE, 28.00::DOUBLE, 0.0::DOUBLE)
+        ) AS t(
+            billing_period, bill_invoice_id, line_item_line_item_type, line_item_currency_code,
+            line_item_unblended_cost, line_item_net_unblended_cost,
+            reservation_effective_cost, savings_plan_savings_plan_effective_cost
+        )
+        """,
+    )
+    m_v3 = write_manifest(v3_dir, make_aws_manifest([_cur2_dataset_entry(rel, v3_size, row_count=2)]))
+    with pytest.raises(ReconciliationError) as exc3:
+        run_bridge(m_v3, tmp_path / "out_v3")
+    assert "discountedusage" in str(exc3.value).lower() or "commitment" in str(exc3.value).lower()

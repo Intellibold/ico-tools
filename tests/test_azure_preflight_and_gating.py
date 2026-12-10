@@ -225,6 +225,45 @@ class AzureByoPreflightTest(unittest.TestCase):
             codes = {lim["code"] for lim in manifest["limitations"]}
             self.assertIn("AZURE_MCA_PRICESHEET_13M_LIMIT", codes)
 
+    def test_non_interactive_dry_run_without_skip_disclaimer_exits_2(self) -> None:
+        backend = FakeAzureBackend()
+        rt = backend.make_runtime()
+        rc, _, err = run_azure_main(
+            ["--dest", DEST_URI, "--non-interactive", "--dry-run"],
+            rt,
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn("--skip-disclaimer", err)
+        self.assertEqual(rt.cmd_calls, [])
+
+    def test_missing_data_plane_rbac_fails_preflight_with_admin_role_command_and_no_iam_mutation(self) -> None:
+        backend = FakeAzureBackend(data_plane_403=True)
+        rt = backend.make_runtime()
+        rc, out, err = run_azure_main(
+            ["--dest", DEST_URI, "--non-interactive", "--skip-disclaimer", "--skip-acl-review"],
+            rt,
+        )
+        self.assertEqual(rc, 1)
+        combined = out + "\n" + err
+        self.assertIn("Storage Blob Data Contributor", combined)
+        self.assertIn("az role assignment create", combined)
+        self.assertIn(f"/storageAccounts/{SA_NAME}", combined)
+        for call in rt.cmd_calls:
+            self.assertFalse(
+                len(call.cmd) >= 4 and call.cmd[:4] == ("az", "role", "assignment", "create"),
+                f"Collector must never mutate IAM: {call.cmd}",
+            )
+
+        # Dry-run also blocks with exit 1 and reports the copy-pasteable command
+        rt_dry = backend.make_runtime()
+        rc_dry, out_dry, err_dry = run_azure_main(
+            ["--dest", DEST_URI, "--dry-run", "--non-interactive", "--skip-disclaimer"],
+            rt_dry,
+        )
+        self.assertEqual(rc_dry, 1)
+        self.assertIn("az role assignment create", out_dry + "\n" + err_dry)
+        self.assertIn("Storage Blob Data Contributor", out_dry + "\n" + err_dry)
+
 
 class AzureDirectPreflightGuardrailsTest(unittest.TestCase):
     def test_direct_mode_above_13_months_exits_2_even_with_force_direct(self) -> None:

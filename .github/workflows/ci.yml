@@ -16,7 +16,7 @@ permissions:
 jobs:
   shell-lint:
     name: Shell syntax & ShellCheck
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
@@ -37,7 +37,7 @@ jobs:
 
   python-tests:
     name: Python ${{ matrix.python-version }} (stdlib unittest & privacy lint)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

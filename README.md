@@ -30,6 +30,27 @@ The tools are intended to be executed by the **Customer** in the **Customer**'s 
 - [MANIFEST_SCHEMA.md](MANIFEST_SCHEMA.md) — Public `manifest.json` (`schema_version: "2.0"`) contract and canonical 20-ID `schema_profile` registry.
 - [TESTING.md](TESTING.md) — Tier 1 local/CI verification commands, shared test harness extension contract, and Tier 2 manual Cloud Shell verification checklist.
 
+### Amazon Web Services (`scripts/aws_collect.sh`)
+
+Extracts up to 36 complete calendar months of AWS **Billing Exports** (CUR 2.0 via `bcm-data-exports` or Legacy CUR) from AWS CloudShell or a local workstation with zero `pip` dependencies:
+
+- **Control-plane pinning & topology detection:** Pins billing, Organizations, Data Exports, Invoicing, Savings Plans, and Cost Explorer calls to `us-east-1`; classifies `org_management`, `org_member`, `standalone_direct`, `billing_transfer`, and `channel_partner_pro_forma` (requiring confirmation or `--allow-channel-partner` on pro-forma **Channel Partner** views).
+- **Manifest-first server-side snapshot:** Resolves files strictly from each period's active `*-Manifest.json` (excluding orphaned `CREATE_NEW_REPORT` objects), server-side copies `< 5 GB` objects via `aws s3api copy-object --checksum-algorithm SHA256` with unencoded Hive `BILLING_PERIOD=YYYY-MM` keys, branches `>= 5 GB` objects to multipart `aws s3 cp`, and supports `--resume` via remote `checkpoint.json`.
+- **Zero-cost defaults & opt-in Cost Explorer:** Collects free 36-month `invoicing:ListInvoiceSummaries` (`control_totals`) and free global Savings Plans + enabled-region EC2/RDS RI inventories by default while making **zero paid Cost Explorer calls** unless `--fallback-cost-explorer` or `--include-ce-commitments` is explicitly passed.
+
+```bash
+# Dry-run discovery and BYO S3 pre-flight
+bash scripts/aws_collect.sh --dry-run --dest s3://example-bucket/staging --months 36
+
+# Non-interactive 36-month storage-mode snapshot
+bash scripts/aws_collect.sh --dest s3://example-bucket/staging --months 36 \
+  --non-interactive --skip-disclaimer --skip-acl-review
+
+# Resume an interrupted run from remote checkpoint.json
+bash scripts/aws_collect.sh --resume s3://example-bucket/staging/<run_id> \
+  --non-interactive --skip-disclaimer --skip-acl-review
+```
+
 ### Legacy v1 Fallback (`v1.0.0`)
 
 In-flight legacy v1 **Engagements** that require the pre-v2 scripts (`scripts/azure_collect.sh` and `scripts/gcp_collect.sh` with legacy positional arguments) can pin to the immutable annotated tag [`v1.0.0`](../../releases/tag/v1.0.0) (commit `72a1795`):
@@ -37,6 +58,102 @@ In-flight legacy v1 **Engagements** that require the pre-v2 scripts (`scripts/az
 ```bash
 git clone --branch v1.0.0 --depth 1 https://github.com/radiare-innovation/ico-tools.git
 ```
+
+## Microsoft Azure Collector (`scripts/azure_collect.sh`)
+
+`scripts/azure_collect.sh` (`v2.0.0`) is a zero-`pip`, single-file **Customer**-facing control-plane collector safe for Azure Cloud Shell (`5 GB` `$HOME`, 20-minute idle timeout, non-root).
+
+### Prerequisites
+
+- Authenticated Azure CLI (`az login` or Azure Cloud Shell) and `python3` (`3.9+`, stdlib only).
+- **Storage mode (recommended for 36 months):** A **Customer**-owned, same-tenant BYO Azure Storage Account and container (`--dest`) with `Microsoft.CostManagementExports` registered on the destination subscription, `TLS1_2`, `allowBlobPublicAccess=false`, `bypass=AzureServices` (if firewalled), and `Storage Blob Data Contributor` on the executing identity. The collector never creates storage accounts or containers and never deletes staged billing data; run with `--dry-run` to print copy-pasteable least-privilege provisioning commands.
+- **Direct fallback (`<= 13 months` / `<= 100 MB`):** Strictly read-only `generateCostDetailsReport` download into `--out`.
+
+### Usage
+
+```bash
+# Check version
+bash scripts/azure_collect.sh --version
+
+# Read-only discovery and pre-flight check
+bash scripts/azure_collect.sh --dest "https://examplestaging.blob.core.windows.net/ico-exports" --dry-run
+
+# Guided interactive 36-month storage-mode extraction (ranks Azure-owning MCA Billing Profiles first)
+bash scripts/azure_collect.sh --dest "https://examplestaging.blob.core.windows.net/ico-exports"
+
+# Non-interactive storage-mode run (12-month concurrent waves, Parquet + Snappy, annual PriceSheet)
+bash scripts/azure_collect.sh \
+  --dest "https://examplestaging.blob.core.windows.net/ico-exports" \
+  --months 36 \
+  --customer-id acme-example \
+  --non-interactive --skip-disclaimer --skip-acl-review
+
+# Queue a wave and exit immediately, then collect later from remote checkpoint.json
+bash scripts/azure_collect.sh \
+  --dest "https://examplestaging.blob.core.windows.net/ico-exports" \
+  --run-id run-20261210 --trigger-only \
+  --non-interactive --skip-disclaimer --skip-acl-review
+bash scripts/azure_collect.sh \
+  --resume "https://examplestaging.blob.core.windows.net/ico-exports/run-20261210" \
+  --non-interactive --skip-disclaimer --skip-acl-review
+```
+
+### Azure-Specific Options
+
+- `--scope ARM_SCOPE` — Explicit Billing Account, Billing Profile, Invoice Section, or Subscription ARM scope (auto-discovered if omitted).
+- `--price-sheet-months annual|latest|all|none` — `PriceSheet` snapshot cadence (default: `annual`, capturing latest + `-12m` on MCA or latest + `-12m`, `-24m` on EA).
+- `--trigger-only` — Queue exports into remote `checkpoint.json` and exit `0` without polling.
+- `--resume DEST/RUN_ID` — Resume polling and remaining waves from remote `checkpoint.json` without duplicate export triggers.
+- `--keep-exports` — Retain temporary `Microsoft.CostManagement/exports` definitions after completion (default removes only the definitions while preserving all staged blobs).
+- `--max-poll-seconds N` — Maximum poll timeout per 12-month wave in seconds (default: `1800`).
+- `--allow-channel-partner` — Explicitly permit extraction on detected **Channel Partner** (CSP/MPA) scopes (`commercial_pricing_valid: false`, `critical` `AZURE_CSP_COST_VISIBILITY_RETAIL_ONLY`).
+- `--verbose` — Print verbose Azure REST diagnostics.
+
+Legacy v1 positional arguments are rejected with exit code `2` and the exact translated v2 flag command. See [LIMITATIONS.md](LIMITATIONS.md#microsoft-azure) and [MANIFEST_SCHEMA.md](MANIFEST_SCHEMA.md#microsoft-azure-8) for canonical limitation codes and `schema_profile` IDs.
+
+## Google Cloud Platform (`scripts/gcp_collect.sh`)
+
+`scripts/gcp_collect.sh` (`v2.0.0`) is a single-file, zero-`pip` control-plane collector for GCP Cloud Shell and local terminals (`bash`, `python3` `3.9+` stdlib, authenticated `gcloud` + `bq` CLI).
+
+### Key Capabilities
+
+- **Direct paginated BigQuery REST discovery:** Uses `gcloud auth print-access-token` + paginated BigQuery REST (`pageToken`) to discover Detailed/Standard **Billing Export** tables, `cloud_pricing_export`, and Analytics Hub `LINKED` datasets (`cud_subscriptions_export`, native FOCUS) across 100–500+ datasets without looped `bq` subprocesses.
+- **BYO GCS staging validation & server-side Parquet:** Enforces BigQuery-to-GCS location co-location, verifies uniform bucket-level access and public access prevention, fails fast on Bucket Retention Lock, warns on Soft Delete (`GCP_GCS_SOFT_DELETE_ENABLED`), and runs server-side `EXPORT DATA` (`PARQUET` + `SNAPPY`) preserving nested `STRUCT`/`ARRAY` fields and `DECIMAL(38,9)` `*_exact` columns.
+- **Invoice-accurate SQL & 3-stage pre-flight:** Filters strictly by `invoice.month` across all `cost_type` values, prunes `_PARTITIONDATE` from observed Stage 2 `MIN/MAX(DATE(_PARTITIONTIME))` bounds (+ `OR _PARTITIONTIME IS NULL`), flags truncated closed months (`GCP_INCOMPLETE_MONTH_COVERAGE`), emits monthly `NUMERIC` `control_totals`, and indexes multi-shard `part-*.parquet` files with zero-download `crc32c` checksums.
+- **Resumability & direct fallback:** Supports `--resume gs://<bucket>[/prefix]/<run_id>` via remote `checkpoint.json` and a pre-flight-guarded direct `.csv.gz` fallback (`<= 500,000 rows` and `<= 400 MB` uncompressed CSV).
+
+### Quick Start
+
+```bash
+# Check version or help
+bash scripts/gcp_collect.sh --version
+bash scripts/gcp_collect.sh --help
+
+# Guided interactive storage-mode run (36 complete calendar months)
+bash scripts/gcp_collect.sh --dest gs://example-staging-bucket/ico-export
+
+# Non-interactive dry-run pre-flight check (writes no billing data)
+bash scripts/gcp_collect.sh \
+  --dry-run --non-interactive --skip-disclaimer \
+  --project example-billing-project \
+  --billing-account 012345-6789AB-CDEF01 \
+  --dataset billing_export \
+  --dest gs://example-staging-bucket/ico-export \
+  --out ./gcp_dry_run.json
+
+# Resume an interrupted Cloud Shell run from remote checkpoint.json
+bash scripts/gcp_collect.sh --resume gs://example-staging-bucket/ico-export/<run_id>
+```
+
+### GCP-Specific Flags
+
+- `--billing-account ID` — Billing Account ID (`XXXXXX-XXXXXX-XXXXXX`; auto-discovered).
+- `--project ID` — BigQuery hosting project ID (auto-discovered from active `gcloud` config).
+- `--dataset NAME` — Primary BigQuery billing dataset ID (rejects table names with exit `2`).
+- `--location LOC` — Override auto-detected BigQuery dataset location.
+- `--extra-tables PROJ.DS.TBL,...` — Additional historical BigQuery billing tables stitched via `UNION ALL`.
+- `--pricing-months monthly|latest|none` — `cloud_pricing_export` snapshot cadence (default: `monthly`).
+- `--skip-compute-commitments` — Skip best-effort `gcloud compute commitments list` inventory.
 
 ---
 

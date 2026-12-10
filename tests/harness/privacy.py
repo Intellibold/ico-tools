@@ -11,8 +11,6 @@ import sys
 from pathlib import Path
 from typing import FrozenSet, Iterable, List, Tuple, Union
 
-from tests.harness.loader import BEGIN_EMBEDDED_PYTHON
-
 _AWS_ACCESS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")
 _TOKEN_RE = re.compile(
@@ -136,12 +134,6 @@ def lint_repo_privacy(repo_root: Union[str, Path]) -> List[str]:
         try:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
-            continue
-        # Legacy v1 scripts/gcp_collect.sh (upstream commit 72a1795) contains a
-        # pre-existing example billing account string in bash comments; it is
-        # skipped only until replaced by the v2 collector (which contains the
-        # embedded Python marker).
-        if rel_posix == "scripts/gcp_collect.sh" and BEGIN_EMBEDDED_PYTHON not in text:
             continue
         findings.extend(lint_text_privacy(text, source=rel_posix))
     return findings

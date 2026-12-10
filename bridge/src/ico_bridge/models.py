@@ -110,9 +110,37 @@ class BridgeResult:
     limitations: Tuple[Dict[str, Any], ...]
     coverage_gaps: Tuple[Dict[str, Any], ...]
     summary_path: Optional[Path] = None
+    reconciliation_hints: Optional[Dict[str, Any]] = None
+
+    def _overall_sign_off_status(self) -> str:
+        if any(c.status == "fail" for c in self.tie_out_checks):
+            return "fail"
+        if (
+            any(c.status == "warn" for c in self.tie_out_checks)
+            or self.channel_partner_banner is not None
+            or bool(self.warnings)
+            or bool(self.coverage_gaps)
+            or any(
+                isinstance(lim, dict) and lim.get("severity") in ("warning", "critical")
+                for lim in self.limitations
+            )
+        ):
+            return "warn"
+        return "pass"
 
     def to_summary_dict(self) -> Dict[str, Any]:
         """Serialize into a JSON-compatible Reconciliation Sign-Off Pack check summary."""
+        serialized_checks = [
+            {
+                "name": c.name,
+                "status": c.status,
+                "message": c.message,
+                "details": dict(c.details),
+            }
+            for c in self.tie_out_checks
+        ]
+        limitations_list = list(self.limitations)
+        coverage_gaps_list = list(self.coverage_gaps)
         return {
             "spec_version": self.spec_version,
             "hyperscaler": self.hyperscaler,
@@ -136,16 +164,17 @@ class BridgeResult:
                 for o in self.outputs
             ],
             "dataset_actions": dict(self.dataset_actions),
-            "tie_out_checks": [
-                {
-                    "name": c.name,
-                    "status": c.status,
-                    "message": c.message,
-                    "details": dict(c.details),
-                }
-                for c in self.tie_out_checks
-            ],
+            "tie_out_checks": serialized_checks,
             "warnings": list(self.warnings),
-            "limitations": list(self.limitations),
-            "coverage_gaps": list(self.coverage_gaps),
+            "limitations": limitations_list,
+            "coverage_gaps": coverage_gaps_list,
+            "sign_off_pack": {
+                "overall_status": self._overall_sign_off_status(),
+                "channel_partner_warning": self.channel_partner_banner,
+                "tie_out_deltas": serialized_checks,
+                "warnings": list(self.warnings),
+                "limitations": limitations_list,
+                "coverage_gaps": coverage_gaps_list,
+                "reconciliation_hints": self.reconciliation_hints,
+            },
         }

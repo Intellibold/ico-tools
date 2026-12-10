@@ -478,6 +478,167 @@
           ]
         }
       }
+    },
+    "gcp": {
+      "default_profiles": [
+        "gcp.billing.detailed.v2",
+        "gcp.billing.standard.v2"
+      ],
+      "auxiliary_profiles": [
+        "gcp.cud.analysis.v2",
+        "gcp.cud.subscriptions.v2",
+        "gcp.pricing.export.v2",
+        "gcp.compute.commitments.v2"
+      ],
+      "profile_expected_billing_basis": {
+        "gcp.billing.detailed.v2": "actual",
+        "gcp.billing.standard.v2": "actual"
+      },
+      "wire_normalizations": {
+        "filter_column": "invoice_month",
+        "filter_struct_source": "invoice.month",
+        "exact_decimal_type": "DECIMAL(38,9)",
+        "exact_columns": [
+          "cost_exact",
+          "total_credits_exact",
+          "net_cost_exact",
+          "cost_at_list_exact"
+        ],
+        "credits_array_column": "credits",
+        "brl_currency_code": "BRL",
+        "cost_brl_rule": "CASE WHEN currency = 'BRL' THEN CAST(cost_exact AS DECIMAL(38,9)) ELSE NULL END",
+        "incomplete_month_limitation_code": "GCP_INCOMPLETE_MONTH_COVERAGE"
+      },
+      "tie_out_invariants": {
+        "control_totals_diff_tolerance": "0.000000000",
+        "credits_reconciliation_tolerance": "0.000000000",
+        "exclude_incomplete_months_from_pass_fail": true
+      },
+      "outputs": {
+        "usage_v1_compat": {
+          "filename": "gcp_usage_v1_compat.csv",
+          "billing_basis": "actual",
+          "target_schema": "gcp_v1_compat",
+          "profiles": [
+            "gcp.billing.detailed.v2",
+            "gcp.billing.standard.v2"
+          ]
+        }
+      },
+      "target_schemas": {
+        "gcp_v1_compat": {
+          "column_count": 37,
+          "columns": [
+            "sku_id",
+            "billing_account_id",
+            "project_name",
+            "project_id",
+            "project_number",
+            "project_hierarchy",
+            "service_description",
+            "service_id",
+            "sku_description",
+            "currency",
+            "cost_type",
+            "usage_start_time",
+            "usage_end_time",
+            "usage_amount",
+            "usage_unit",
+            "cost_brl",
+            "conversion_rate",
+            "cost_usd",
+            "month_start",
+            "year_start",
+            "day_start",
+            "month_end",
+            "year_end",
+            "day_end",
+            "billing_period_start",
+            "billing_period_end",
+            "total_credits",
+            "credit_type",
+            "credit_id",
+            "credit_name",
+            "credit_full_name",
+            "invoice_month",
+            "cost_exact",
+            "total_credits_exact",
+            "net_cost_exact",
+            "cost_at_list_exact",
+            "is_month_complete"
+          ]
+        }
+      }
+    },
+    "aws": {
+      "cur_profiles": [
+        "aws.cur2.v1",
+        "aws.cur_legacy.v1"
+      ],
+      "invoicing_profiles": [
+        "aws.invoicing.summaries.v2"
+      ],
+      "directional_profiles": [
+        "aws.ce.monthly_fallback.v2",
+        "aws.ce.commitments_13m.v2"
+      ],
+      "auxiliary_profiles": [
+        "aws.commitment.inventory.v2"
+      ],
+      "materialize_legacy_csv": false,
+      "wire_normalizations": {
+        "string_decimal_38_9_columns": [
+          "line_item_blended_rate",
+          "line_item_unblended_rate",
+          "line_item_net_unblended_rate",
+          "pricing_public_on_demand_rate",
+          "savings_plan_savings_plan_rate",
+          "reservation_number_of_reservations",
+          "reservation_total_reserved_units",
+          "reservation_total_reserved_normalized_units",
+          "reservation_units_per_reservation",
+          "reservation_normalized_units_per_reservation",
+          "savings_plan_amortized_upfront_commitment_for_billing_period"
+        ],
+        "string_timestamp_columns": [
+          "reservation_start_time",
+          "reservation_end_time",
+          "savings_plan_start_time",
+          "savings_plan_end_time"
+        ],
+        "manual_discount_compat_limitation_code": "AWS_CUR_MANUAL_DISCOUNT_COMPAT"
+      },
+      "anti_double_counting": {
+        "standalone_discount_line_item_types": [
+          "EdpDiscount",
+          "PrivateRateDiscount",
+          "BundledDiscount",
+          "SppDiscount",
+          "DistributorDiscount"
+        ],
+        "cash_commitment_fee_line_item_types": [
+          "RIFee",
+          "Fee",
+          "SavingsPlanRecurringFee",
+          "SavingsPlanUpfrontFee",
+          "SavingsPlanNegation"
+        ],
+        "rules": [
+          "Never sum line_item_unblended_cost and line_item_net_unblended_cost together.",
+          "Cash Invoice tie-out sums line_item_unblended_cost across all line_item_line_item_type values.",
+          "When using line_item_net_unblended_cost, exclude standalone discount rows (EdpDiscount, PrivateRateDiscount, BundledDiscount, SppDiscount, DistributorDiscount).",
+          "Never sum RIFee / SavingsPlanRecurringFee cash fees with amortized reservation_effective_cost / savings_plan_savings_plan_effective_cost covered usage.",
+          "Isolate aws.ce.monthly_fallback.v2 and aws.ce.commitments_13m.v2 (invoice_reconcilable: false) from legal Invoice tie-out."
+        ]
+      },
+      "tie_out_invariants": {
+        "relative_tolerance_ratio": "0.0001",
+        "absolute_tolerance_by_currency": {
+          "DEFAULT": "0.05",
+          "USD": "0.05",
+          "BRL": "0.10"
+        }
+      }
     }
   }
 }

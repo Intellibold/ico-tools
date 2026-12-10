@@ -197,7 +197,16 @@ def test_empty_azure_dataset_emits_header_only_63_col_csv(tmp_path: Path) -> Non
 
 
 def test_handler_registry_extension_point_for_gcp_and_aws(tmp_path: Path) -> None:
-    """Verify #39 can plug GCP/AWS handlers into ico_bridge.handlers without editing runner/CLI."""
+    """Verify all three built-in handlers register cleanly and custom handlers can override via register_handler()."""
+    from ico_bridge.handlers import get_handler, register_builtin_handlers
+
+    register_builtin_handlers()
+    assert set(registered_hyperscalers()) >= {"azure", "gcp", "aws"}
+
+    with pytest.raises(UnsupportedHyperscalerError) as exc_info:
+        get_handler("unregistered-cloud")
+    assert exc_info.value.exit_code == 2
+
     run_dir = tmp_path / "run_gcp"
     out_dir = tmp_path / "out_gcp"
     rel = "datasets/billing/2025-03/part-000.parquet"
@@ -232,12 +241,7 @@ def test_handler_registry_extension_point_for_gcp_and_aws(tmp_path: Path) -> Non
     )
     m_path = write_manifest(run_dir, gcp_manifest)
 
-    # Before #39 registers a GCP handler, run_bridge fails fast cleanly with exit code 2.
-    with pytest.raises(UnsupportedHyperscalerError) as exc_info:
-        run_bridge(m_path, out_dir)
-    assert exc_info.value.exit_code == 2
-
-    # Registering a handler via register_handler() dispatches through run_bridge cleanly.
+    # Registering a custom handler via register_handler() dispatches through run_bridge cleanly.
     class _StubGcpHandler:
         hyperscaler = "gcp"
 
@@ -250,13 +254,16 @@ def test_handler_registry_extension_point_for_gcp_and_aws(tmp_path: Path) -> Non
                 ),
             )
 
+    original = _HANDLERS.get("gcp")
     register_handler(_StubGcpHandler())
     try:
-        assert "gcp" in registered_hyperscalers()
         result = run_bridge(m_path, out_dir)
         assert result.hyperscaler == "gcp"
         assert result.dataset_actions["billing_detailed"] == "stub_validated"
         summary = json.loads((out_dir / "reconciliation_summary.json").read_text(encoding="utf-8"))
         assert summary["tie_out_checks"][0]["name"] == "gcp_stub"
     finally:
-        _HANDLERS.pop("gcp", None)
+        if original is not None:
+            _HANDLERS["gcp"] = original
+        else:
+            _HANDLERS.pop("gcp", None)

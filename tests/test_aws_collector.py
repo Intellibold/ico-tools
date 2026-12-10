@@ -1419,6 +1419,99 @@ class AwsSupplementsAndCostExplorerTest(unittest.TestCase):
         self.assertEqual(manifest["control_totals"]["2026-03"][0]["invoice_id"], "INV-2026-03-001")
         self.assertEqual(manifest["control_totals"]["2026-03"][0]["fx_rate"], "5.0000")
 
+    def test_missing_cur_datafiles_never_checkpointed_marks_partial_with_gap_and_retried_on_resume(self) -> None:
+        s3_objects: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        _add_cur2_period(
+            s3_objects,
+            "example-cur-bucket",
+            "cur2",
+            "ico-cur2",
+            "2026-02",
+            active_files=[{"name": "part-1.snappy.parquet", "size": 512}],
+        )
+        _add_cur2_period(
+            s3_objects,
+            "example-cur-bucket",
+            "cur2",
+            "ico-cur2",
+            "2026-03",
+            active_files=[
+                {"name": "part-1.snappy.parquet", "size": 512},
+                {"name": "part-2.snappy.parquet", "size": 768},
+            ],
+        )
+        # Delete one dataFiles[] object from S3 while keeping it listed in the CUR 2.0 manifest
+        missing_key = "cur2/ico-cur2/data/BILLING_PERIOD=2026-03/part-2.snappy.parquet"
+        saved_obj = s3_objects.pop(("example-cur-bucket", missing_key))
+
+        env = FakeAwsEnvironment(cur2_exports=[_make_cur2_export()], s3_objects=s3_objects)
+        env.invoicing_access_denied = True
+        rt1 = FakeRuntime(cmd_handler=env.handle, now_epoch=FIXED_NOW_EPOCH)
+        run_id = "run-missing-datafile"
+        rc1, _out1, err1, _ = _invoke_main(
+            [
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+                "--dest",
+                "s3://example-dest/staging",
+                "--run-id",
+                run_id,
+                "--months",
+                "2",
+                "--skip-regional-ri",
+            ],
+            rt1,
+        )
+        self.assertEqual(rc1, 0, err1)
+        cp = json.loads(env.uploaded_objects[("example-dest", f"staging/{run_id}/checkpoint.json")].decode("utf-8"))
+        self.assertIn("2026-02", cp.get("completed_periods", {}))
+        self.assertNotIn(
+            "2026-03",
+            cp.get("completed_periods", {}),
+            "Period with missing dataFiles[] object must NEVER be checkpointed as completed",
+        )
+
+        m1 = json.loads(env.uploaded_objects[("example-dest", f"staging/{run_id}/manifest.json")].decode("utf-8"))
+        assert_valid_manifest_v2(m1)
+        self.assertEqual(m1["status"], "partial")
+        cur_ds1 = next(d for d in m1["datasets"] if d["name"] == "cur2")
+        self.assertEqual(cur_ds1["status"], "partial")
+        self.assertEqual(m1["actual_coverage"]["covered_months"], ["2026-02"])
+        self.assertEqual(m1["actual_coverage"]["missing_months"], ["2026-03"])
+        gaps = [g for g in m1["coverage_gaps"] if g["dataset"] == "cur2"]
+        self.assertTrue(gaps)
+        self.assertIn("2026-03", gaps[0]["missing_months"])
+        self.assertIn("AWS_CUR_MISSING_MONTHS", {lim["code"] for lim in m1["limitations"]})
+
+        # Restore the missing S3 object and --resume: 2026-03 must be retried and complete
+        env.s3_objects[("example-cur-bucket", missing_key)] = saved_obj
+        rt2 = FakeRuntime(cmd_handler=env.handle, now_epoch=FIXED_NOW_EPOCH)
+        rc2, _out2, err2, _ = _invoke_main(
+            [
+                "--non-interactive",
+                "--skip-disclaimer",
+                "--skip-acl-review",
+                "--resume",
+                f"s3://example-dest/staging/{run_id}",
+                "--months",
+                "2",
+                "--skip-regional-ri",
+            ],
+            rt2,
+        )
+        self.assertEqual(rc2, 0, err2)
+        m2 = json.loads(env.uploaded_objects[("example-dest", f"staging/{run_id}/manifest.json")].decode("utf-8"))
+        assert_valid_manifest_v2(m2)
+        self.assertEqual(m2["status"], "complete")
+        self.assertEqual(m2["actual_coverage"]["covered_months"], ["2026-02", "2026-03"])
+        for ds in m2["datasets"]:
+            for fobj in ds["files"]:
+                self.assertIsNotNone(fobj["period"], f"Dataset {ds['name']} file must have non-null YYYY-MM period")
+                self.assertRegex(fobj["period"], r"^\d{4}-(0[1-9]|1[0-2])$")
+        ci_ds = next(d for d in m2["datasets"] if d["name"] == "commitment_inventory")
+        self.assertEqual(ci_ds["files"][0]["period"], "2026-04")
+
     def test_invoicing_access_denied_degrades_gracefully_with_canonical_limitation(self) -> None:
         s3_objects: Dict[Tuple[str, str], Dict[str, Any]] = {}
         _add_cur2_period(

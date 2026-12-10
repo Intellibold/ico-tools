@@ -249,7 +249,7 @@ def _validate_datasets(datasets: Any, hyperscaler: Optional[str], errors: List[s
                 errors.append(f"{fprefix}: expected object")
                 continue
             _check_str(fobj.get("path"), f"{fprefix}.path", errors, non_empty=True)
-            _check_month(fobj.get("period"), f"{fprefix}.period", errors, nullable=True)
+            _check_month(fobj.get("period"), f"{fprefix}.period", errors)
             fbytes = fobj.get("bytes")
             if not _is_non_bool_int(fbytes) or fbytes < 0:
                 errors.append(f"{fprefix}.bytes: expected non-negative int, got {fbytes!r}")

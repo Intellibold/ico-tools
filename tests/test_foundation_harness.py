@@ -263,6 +263,16 @@ class ManifestV2ValidatorTest(unittest.TestCase):
         self.assertIn("cleanup_not_performed", joined)
         self.assertIn("file_count", joined)
 
+    def test_rejects_null_and_ill_formed_file_periods(self) -> None:
+        for bad_period in (None, "", "unbilled", "2025-13", "202501", "2025-00"):
+            manifest = copy.deepcopy(_sample_valid_manifest())
+            manifest["datasets"][0]["files"][0]["period"] = bad_period
+            errors = validate_manifest_v2(manifest)
+            self.assertTrue(
+                any("files[0].period" in e for e in errors),
+                f"Expected files[0].period validation error for {bad_period!r}, got {errors}",
+            )
+
 
 class PrivacyLintTest(unittest.TestCase):
     def test_allows_synthetic_placeholders(self) -> None:

@@ -55,3 +55,25 @@ jobs:
 
       - name: Run privacy regex lint
         run: python -m tests.privacy_lint .
+
+  bridge:
+    name: Operator bridge pytest (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install isolated bridge package and dev test dependencies
+        run: python -m pip install --upgrade pip && pip install "./bridge[dev]"
+
+      - name: Run bridge pytest contract & streaming tests
+        working-directory: bridge
+        run: pytest -v

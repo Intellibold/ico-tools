@@ -38,6 +38,58 @@ In-flight legacy v1 **Engagements** that require the pre-v2 scripts (`scripts/az
 git clone --branch v1.0.0 --depth 1 https://github.com/radiare-innovation/ico-tools.git
 ```
 
+## Microsoft Azure Collector (`scripts/azure_collect.sh`)
+
+`scripts/azure_collect.sh` (`v2.0.0`) is a zero-`pip`, single-file **Customer**-facing control-plane collector safe for Azure Cloud Shell (`5 GB` `$HOME`, 20-minute idle timeout, non-root).
+
+### Prerequisites
+
+- Authenticated Azure CLI (`az login` or Azure Cloud Shell) and `python3` (`3.9+`, stdlib only).
+- **Storage mode (recommended for 36 months):** A **Customer**-owned, same-tenant BYO Azure Storage Account and container (`--dest`) with `Microsoft.CostManagementExports` registered on the destination subscription, `TLS1_2`, `allowBlobPublicAccess=false`, `bypass=AzureServices` (if firewalled), and `Storage Blob Data Contributor` on the executing identity. The collector never creates storage accounts or containers and never deletes staged billing data; run with `--dry-run` to print copy-pasteable least-privilege provisioning commands.
+- **Direct fallback (`<= 13 months` / `<= 100 MB`):** Strictly read-only `generateCostDetailsReport` download into `--out`.
+
+### Usage
+
+```bash
+# Check version
+bash scripts/azure_collect.sh --version
+
+# Read-only discovery and pre-flight check
+bash scripts/azure_collect.sh --dest "https://examplestaging.blob.core.windows.net/ico-exports" --dry-run
+
+# Guided interactive 36-month storage-mode extraction (ranks Azure-owning MCA Billing Profiles first)
+bash scripts/azure_collect.sh --dest "https://examplestaging.blob.core.windows.net/ico-exports"
+
+# Non-interactive storage-mode run (12-month concurrent waves, Parquet + Snappy, annual PriceSheet)
+bash scripts/azure_collect.sh \
+  --dest "https://examplestaging.blob.core.windows.net/ico-exports" \
+  --months 36 \
+  --customer-id acme-example \
+  --non-interactive --skip-disclaimer --skip-acl-review
+
+# Queue a wave and exit immediately, then collect later from remote checkpoint.json
+bash scripts/azure_collect.sh \
+  --dest "https://examplestaging.blob.core.windows.net/ico-exports" \
+  --run-id run-20261210 --trigger-only \
+  --non-interactive --skip-disclaimer --skip-acl-review
+bash scripts/azure_collect.sh \
+  --resume "https://examplestaging.blob.core.windows.net/ico-exports/run-20261210" \
+  --non-interactive --skip-disclaimer --skip-acl-review
+```
+
+### Azure-Specific Options
+
+- `--scope ARM_SCOPE` — Explicit Billing Account, Billing Profile, Invoice Section, or Subscription ARM scope (auto-discovered if omitted).
+- `--price-sheet-months annual|latest|all|none` — `PriceSheet` snapshot cadence (default: `annual`, capturing latest + `-12m` on MCA or latest + `-12m`, `-24m` on EA).
+- `--trigger-only` — Queue exports into remote `checkpoint.json` and exit `0` without polling.
+- `--resume DEST/RUN_ID` — Resume polling and remaining waves from remote `checkpoint.json` without duplicate export triggers.
+- `--keep-exports` — Retain temporary `Microsoft.CostManagement/exports` definitions after completion (default removes only the definitions while preserving all staged blobs).
+- `--max-poll-seconds N` — Maximum poll timeout per 12-month wave in seconds (default: `1800`).
+- `--allow-channel-partner` — Explicitly permit extraction on detected **Channel Partner** (CSP/MPA) scopes (`commercial_pricing_valid: false`, `critical` `AZURE_CSP_COST_VISIBILITY_RETAIL_ONLY`).
+- `--verbose` — Print verbose Azure REST diagnostics.
+
+Legacy v1 positional arguments are rejected with exit code `2` and the exact translated v2 flag command. See [LIMITATIONS.md](LIMITATIONS.md#microsoft-azure) and [MANIFEST_SCHEMA.md](MANIFEST_SCHEMA.md#microsoft-azure-8) for canonical limitation codes and `schema_profile` IDs.
+
 ## Customer data and privacy position
 
 These tools may process commercially sensitive information, including cloud spend, resource usage, billing account metadata, invoice data, pricing data, discounts, commitments, reservation usage, savings plan usage, account identifiers, subscription identifiers, project identifiers, and resource metadata.

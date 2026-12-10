@@ -38,6 +38,50 @@ In-flight legacy v1 **Engagements** that require the pre-v2 scripts (`scripts/az
 git clone --branch v1.0.0 --depth 1 https://github.com/radiare-innovation/ico-tools.git
 ```
 
+## Google Cloud Platform (`scripts/gcp_collect.sh`)
+
+`scripts/gcp_collect.sh` (`v2.0.0`) is a single-file, zero-`pip` control-plane collector for GCP Cloud Shell and local terminals (`bash`, `python3` `3.9+` stdlib, authenticated `gcloud` + `bq` CLI).
+
+### Key Capabilities
+
+- **Direct paginated BigQuery REST discovery:** Uses `gcloud auth print-access-token` + paginated BigQuery REST (`pageToken`) to discover Detailed/Standard **Billing Export** tables, `cloud_pricing_export`, and Analytics Hub `LINKED` datasets (`cud_subscriptions_export`, native FOCUS) across 100–500+ datasets without looped `bq` subprocesses.
+- **BYO GCS staging validation & server-side Parquet:** Enforces BigQuery-to-GCS location co-location, verifies uniform bucket-level access and public access prevention, fails fast on Bucket Retention Lock, warns on Soft Delete (`GCP_GCS_SOFT_DELETE_ENABLED`), and runs server-side `EXPORT DATA` (`PARQUET` + `SNAPPY`) preserving nested `STRUCT`/`ARRAY` fields and `DECIMAL(38,9)` `*_exact` columns.
+- **Invoice-accurate SQL & 3-stage pre-flight:** Filters strictly by `invoice.month` across all `cost_type` values, prunes `_PARTITIONDATE` from observed Stage 2 `MIN/MAX(DATE(_PARTITIONTIME))` bounds (+ `OR _PARTITIONTIME IS NULL`), flags truncated closed months (`GCP_INCOMPLETE_MONTH_COVERAGE`), emits monthly `NUMERIC` `control_totals`, and indexes multi-shard `part-*.parquet` files with zero-download `crc32c` checksums.
+- **Resumability & direct fallback:** Supports `--resume gs://<bucket>[/prefix]/<run_id>` via remote `checkpoint.json` and a pre-flight-guarded direct `.csv.gz` fallback (`<= 500,000 rows` and `<= 400 MB` uncompressed CSV).
+
+### Quick Start
+
+```bash
+# Check version or help
+bash scripts/gcp_collect.sh --version
+bash scripts/gcp_collect.sh --help
+
+# Guided interactive storage-mode run (36 complete calendar months)
+bash scripts/gcp_collect.sh --dest gs://example-staging-bucket/ico-export
+
+# Non-interactive dry-run pre-flight check (writes no billing data)
+bash scripts/gcp_collect.sh \
+  --dry-run --non-interactive --skip-disclaimer \
+  --project example-billing-project \
+  --billing-account 012345-6789AB-CDEF01 \
+  --dataset billing_export \
+  --dest gs://example-staging-bucket/ico-export \
+  --out ./gcp_dry_run.json
+
+# Resume an interrupted Cloud Shell run from remote checkpoint.json
+bash scripts/gcp_collect.sh --resume gs://example-staging-bucket/ico-export/<run_id>
+```
+
+### GCP-Specific Flags
+
+- `--billing-account ID` — Billing Account ID (`XXXXXX-XXXXXX-XXXXXX`; auto-discovered).
+- `--project ID` — BigQuery hosting project ID (auto-discovered from active `gcloud` config).
+- `--dataset NAME` — Primary BigQuery billing dataset ID (rejects table names with exit `2`).
+- `--location LOC` — Override auto-detected BigQuery dataset location.
+- `--extra-tables PROJ.DS.TBL,...` — Additional historical BigQuery billing tables stitched via `UNION ALL`.
+- `--pricing-months monthly|latest|none` — `cloud_pricing_export` snapshot cadence (default: `monthly`).
+- `--skip-compute-commitments` — Skip best-effort `gcloud compute commitments list` inventory.
+
 ## Customer data and privacy position
 
 These tools may process commercially sensitive information, including cloud spend, resource usage, billing account metadata, invoice data, pricing data, discounts, commitments, reservation usage, savings plan usage, account identifiers, subscription identifiers, project identifiers, and resource metadata.

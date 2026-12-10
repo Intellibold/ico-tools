@@ -1,0 +1,660 @@
+{
+  "$comment": "SPDX-License-Identifier: Apache-2.0 | Copyright 2026 Intellibold. All rights reserved. Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.",
+  "spdx_license_identifier": "Apache-2.0",
+  "copyright": "Copyright 2026 Intellibold. All rights reserved.",
+  "spec_version": "1.0",
+  "manifest_schema_version": "2.0",
+  "description": "Versioned declarative mapping contract shared by ico-bridge and target-state Fabric v2 ingestion adapters (ADR-0002).",
+  "hyperscalers": {
+    "azure": {
+      "default_profiles": [
+        "azure.export.actual_cost.2021_10_01",
+        "azure.direct.actual_cost.v2"
+      ],
+      "opt_in_profiles": {
+        "include_amortized": [
+          "azure.export.amortized_cost.2021_10_01",
+          "azure.direct.amortized_cost.v2"
+        ]
+      },
+      "auxiliary_profiles": [
+        "azure.export.reservation_transactions.2023_05_01",
+        "azure.export.price_sheet.2023_05_01",
+        "azure.commitment.inventory.v2",
+        "azure.commitment.utilization.v2"
+      ],
+      "profile_expected_billing_basis": {
+        "azure.export.actual_cost.2021_10_01": "actual",
+        "azure.direct.actual_cost.v2": "actual",
+        "azure.export.amortized_cost.2021_10_01": "amortized",
+        "azure.direct.amortized_cost.v2": "amortized"
+      },
+      "wire_normalizations": {
+        "int96_rebase_mode": "CORRECTED",
+        "sentinel_date_cutoff": "0001-01-05",
+        "string_decimal_casts": [
+          {
+            "source_aliases": [
+              "exchangeRatePricingToBilling",
+              "ExchangeRatePricingToBilling"
+            ],
+            "target_type": "DECIMAL(18,10)",
+            "try_cast": true
+          },
+          {
+            "source_aliases": [
+              "exchangeRate",
+              "ExchangeRate"
+            ],
+            "target_type": "DECIMAL(18,10)",
+            "try_cast": true
+          }
+        ]
+      },
+      "anti_double_counting": {
+        "separate_output_per_basis": true,
+        "exclusive_billing_bases": [
+          ["actual", "amortized"]
+        ],
+        "rules": [
+          "Never union or sum ActualCost and AmortizedCost rows into a single table or CSV.",
+          "Bind 03_azure_ingestion default output strictly to ActualCost (billing_basis=actual) for cash Invoice tie-out.",
+          "Emit AmortizedCost only when --include-amortized is explicitly requested and always into a separate output file."
+        ]
+      },
+      "tie_out_invariants": {
+        "invoice_tie_basis": "actual",
+        "cost_column": "Cost",
+        "enforce_declared_row_count": true
+      },
+      "outputs": {
+        "usage_actual": {
+          "filename": "azure_usage_actual_v1_compat.csv",
+          "billing_basis": "actual",
+          "target_schema": "03_azure_ingestion",
+          "profiles": [
+            "azure.export.actual_cost.2021_10_01",
+            "azure.direct.actual_cost.v2"
+          ]
+        },
+        "usage_amortized": {
+          "filename": "azure_usage_amortized_v1_compat.csv",
+          "billing_basis": "amortized",
+          "opt_in_flag": "include_amortized",
+          "target_schema": "03_azure_ingestion",
+          "profiles": [
+            "azure.export.amortized_cost.2021_10_01",
+            "azure.direct.amortized_cost.v2"
+          ]
+        }
+      },
+      "target_schemas": {
+        "03_azure_ingestion": {
+          "column_count": 63,
+          "columns": [
+            {
+              "target": "SubscriptionId",
+              "sources": ["SubscriptionId", "subscriptionId", "SubscriptionGuid", "subscriptionGuid"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "SubscriptionName",
+              "sources": ["subscriptionName", "SubscriptionName"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "Date",
+              "sources": ["date", "Date", "usageStart", "UsageStart"],
+              "transform": "date_iso",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ServiceName",
+              "sources": ["meterCategory", "MeterCategory", "consumedService", "ConsumedService"],
+              "transform": "derive_service_name",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ResourceGroup",
+              "sources": ["resourceGroupName", "ResourceGroupName", "resourceGroup", "ResourceGroup"],
+              "transform": "derive_resource_group",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "MeterCategory",
+              "sources": ["meterCategory", "MeterCategory"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "Cost",
+              "sources": ["costInBillingCurrency", "CostInBillingCurrency", "cost", "Cost", "pretaxCost", "PretaxCost", "ExtendedCost", "extendedCost"],
+              "transform": "direct",
+              "type": "DOUBLE"
+            },
+            {
+              "target": "UsageQuantity",
+              "sources": ["quantity", "Quantity", "usageQuantity", "UsageQuantity", "consumedQuantity", "ConsumedQuantity"],
+              "transform": "direct",
+              "type": "DOUBLE"
+            },
+            {
+              "target": "BillingCurrency",
+              "sources": ["billingCurrency", "BillingCurrency", "billingCurrencyCode", "BillingCurrencyCode", "currency", "Currency"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "BillingAccountId",
+              "sources": ["billingAccountId", "BillingAccountId"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "BillingAccountName",
+              "sources": ["billingAccountName", "BillingAccountName"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ResourceLocation",
+              "sources": ["resourceLocation", "ResourceLocation", "resourceLocationNormalized", "ResourceLocationNormalized", "instanceLocation", "InstanceLocation"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ResourceId",
+              "sources": ["ResourceId", "resourceId", "InstanceId", "instanceId", "instanceName", "InstanceName"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ResourceName",
+              "sources": ["resourceName", "ResourceName"],
+              "transform": "derive_resource_name",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ResourceType",
+              "sources": ["resourceType", "ResourceType"],
+              "transform": "derive_resource_type",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "MeterId",
+              "sources": ["meterId", "MeterId"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "MeterName",
+              "sources": ["meterName", "MeterName"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "MeterSubcategory",
+              "sources": ["meterSubCategory", "MeterSubCategory", "meterSubcategory", "MeterSubcategory"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "UnitOfMeasure",
+              "sources": ["unitOfMeasure", "UnitOfMeasure"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "EffectivePrice",
+              "sources": ["effectivePrice", "EffectivePrice", "resourceRate", "ResourceRate"],
+              "transform": "direct",
+              "type": "DOUBLE"
+            },
+            {
+              "target": "UnitPrice",
+              "sources": ["unitPrice", "UnitPrice"],
+              "transform": "direct",
+              "type": "DOUBLE"
+            },
+            {
+              "target": "Tags",
+              "sources": ["tags", "Tags"],
+              "transform": "tags_json",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ReservationId",
+              "sources": ["reservationId", "ReservationId"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ReservationName",
+              "sources": ["reservationName", "ReservationName"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "Kind",
+              "sources": ["kind", "Kind"],
+              "transform": "derive_kind",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ChargeType",
+              "sources": ["chargeType", "ChargeType"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "PricingModel",
+              "sources": ["pricingModel", "PricingModel"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "Frequency",
+              "sources": ["frequency", "Frequency"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "PayGPrice",
+              "sources": ["PayGPrice", "payGPrice", "paygPrice"],
+              "transform": "direct",
+              "type": "DOUBLE"
+            },
+            {
+              "target": "MarketPrice",
+              "sources": ["marketPrice", "MarketPrice", "PayGPrice", "payGPrice", "paygPrice"],
+              "transform": "direct",
+              "type": "DOUBLE"
+            },
+            {
+              "target": "CostInUSD",
+              "sources": ["costInUsd", "CostInUSD", "costInUSD"],
+              "transform": "direct",
+              "type": "DOUBLE"
+            },
+            {
+              "target": "PaygCostInBillingCurrency",
+              "sources": ["paygCostInBillingCurrency", "PaygCostInBillingCurrency"],
+              "transform": "direct",
+              "type": "DOUBLE"
+            },
+            {
+              "target": "PaygCostInUSD",
+              "sources": ["paygCostInUsd", "PaygCostInUSD", "paygCostInUSD"],
+              "transform": "direct",
+              "type": "DOUBLE"
+            },
+            {
+              "target": "ExchangeRate",
+              "sources": ["exchangeRate", "ExchangeRate", "exchangeRatePricingToBilling", "ExchangeRatePricingToBilling"],
+              "transform": "decimal",
+              "precision": 18,
+              "scale": 10,
+              "type": "DECIMAL(18,10)"
+            },
+            {
+              "target": "ExchangeRatePricingToBilling",
+              "sources": ["exchangeRatePricingToBilling", "ExchangeRatePricingToBilling"],
+              "transform": "decimal",
+              "precision": 18,
+              "scale": 10,
+              "type": "DECIMAL(18,10)"
+            },
+            {
+              "target": "BenefitId",
+              "sources": ["benefitId", "BenefitId"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "BenefitName",
+              "sources": ["benefitName", "BenefitName"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "Term",
+              "sources": ["term", "Term"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "PlanName",
+              "sources": ["planName", "PlanName"],
+              "transform": "nullable_string",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "Product",
+              "sources": ["ProductName", "productName", "product", "Product"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ProductOrderName",
+              "sources": ["productOrderName", "ProductOrderName"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "OfferId",
+              "sources": ["offerId", "OfferId"],
+              "transform": "nullable_string",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "PartNumber",
+              "sources": ["partNumber", "PartNumber"],
+              "transform": "nullable_string",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "BillingProfileId",
+              "sources": ["billingProfileId", "BillingProfileId"],
+              "transform": "nullable_string",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "BillingProfileName",
+              "sources": ["billingProfileName", "BillingProfileName"],
+              "transform": "nullable_string",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "InvoiceSectionId",
+              "sources": ["invoiceSectionId", "InvoiceSectionId", "invoiceSection", "InvoiceSection"],
+              "transform": "nullable_string",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "InvoiceSectionName",
+              "sources": ["invoiceSectionName", "InvoiceSectionName"],
+              "transform": "nullable_string",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "InvoiceId",
+              "sources": ["invoiceId", "InvoiceId"],
+              "transform": "nullable_string",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "CostCenter",
+              "sources": ["costCenter", "CostCenter"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "AccountName",
+              "sources": ["accountName", "AccountName"],
+              "transform": "nullable_string",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "AccountOwnerId",
+              "sources": ["accountOwnerId", "AccountOwnerId"],
+              "transform": "nullable_string",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "BillingPeriodStartDate",
+              "sources": ["billingPeriodStartDate", "BillingPeriodStartDate"],
+              "fallback_sources": ["servicePeriodStartDate", "ServicePeriodStartDate"],
+              "transform": "date_iso_fallback",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "BillingPeriodEndDate",
+              "sources": ["billingPeriodEndDate", "BillingPeriodEndDate"],
+              "fallback_sources": ["servicePeriodEndDate", "ServicePeriodEndDate"],
+              "transform": "date_iso_fallback",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ServicePeriodStartDate",
+              "sources": ["servicePeriodStartDate", "ServicePeriodStartDate"],
+              "transform": "date_iso",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ServicePeriodEndDate",
+              "sources": ["servicePeriodEndDate", "ServicePeriodEndDate"],
+              "transform": "date_iso",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "IsAzureCreditEligible",
+              "sources": ["isAzureCreditEligible", "IsAzureCreditEligible"],
+              "transform": "boolean",
+              "type": "BOOLEAN"
+            },
+            {
+              "target": "PublisherType",
+              "sources": ["publisherType", "PublisherType"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "PublisherName",
+              "sources": ["publisherName", "PublisherName"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ConsumedService",
+              "sources": ["consumedService", "ConsumedService"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ServiceFamily",
+              "sources": ["serviceFamily", "ServiceFamily"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "AdditionalInfo",
+              "sources": ["additionalInfo", "AdditionalInfo"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ServiceInfo1",
+              "sources": ["serviceInfo1", "ServiceInfo1"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            },
+            {
+              "target": "ServiceInfo2",
+              "sources": ["serviceInfo2", "ServiceInfo2"],
+              "transform": "direct",
+              "type": "VARCHAR"
+            }
+          ]
+        }
+      }
+    },
+    "gcp": {
+      "default_profiles": [
+        "gcp.billing.detailed.v2",
+        "gcp.billing.standard.v2"
+      ],
+      "auxiliary_profiles": [
+        "gcp.cud.analysis.v2",
+        "gcp.cud.subscriptions.v2",
+        "gcp.pricing.export.v2",
+        "gcp.compute.commitments.v2"
+      ],
+      "profile_expected_billing_basis": {
+        "gcp.billing.detailed.v2": "actual",
+        "gcp.billing.standard.v2": "actual"
+      },
+      "wire_normalizations": {
+        "filter_column": "invoice_month",
+        "filter_struct_source": "invoice.month",
+        "exact_decimal_type": "DECIMAL(38,9)",
+        "exact_columns": [
+          "cost_exact",
+          "total_credits_exact",
+          "net_cost_exact",
+          "cost_at_list_exact"
+        ],
+        "credits_array_column": "credits",
+        "brl_currency_code": "BRL",
+        "cost_brl_rule": "CASE WHEN currency = 'BRL' THEN CAST(cost_exact AS DECIMAL(38,9)) ELSE NULL END",
+        "incomplete_month_limitation_code": "GCP_INCOMPLETE_MONTH_COVERAGE"
+      },
+      "tie_out_invariants": {
+        "control_totals_diff_tolerance": "0.000000000",
+        "credits_reconciliation_tolerance": "0.000000000",
+        "exclude_incomplete_months_from_pass_fail": true
+      },
+      "outputs": {
+        "usage_v1_compat": {
+          "filename": "gcp_usage_v1_compat.csv",
+          "billing_basis": "actual",
+          "target_schema": "gcp_v1_compat",
+          "profiles": [
+            "gcp.billing.detailed.v2",
+            "gcp.billing.standard.v2"
+          ]
+        },
+        "usage_v1_exact_sidecar": {
+          "filename": "gcp_usage_v1_exact_sidecar.csv",
+          "billing_basis": "actual",
+          "target_schema": "gcp_v1_exact_sidecar",
+          "profiles": [
+            "gcp.billing.detailed.v2",
+            "gcp.billing.standard.v2"
+          ]
+        }
+      },
+      "target_schemas": {
+        "gcp_v1_compat": {
+          "column_count": 31,
+          "columns": [
+            "sku_id",
+            "billing_account_id",
+            "project_name",
+            "project_id",
+            "project_number",
+            "project_hierarchy",
+            "service_description",
+            "service_id",
+            "sku_description",
+            "currency",
+            "cost_type",
+            "usage_start_time",
+            "usage_end_time",
+            "usage_amount",
+            "usage_unit",
+            "cost_brl",
+            "conversion_rate",
+            "cost_usd",
+            "month_start",
+            "year_start",
+            "day_start",
+            "month_end",
+            "year_end",
+            "day_end",
+            "billing_period_start",
+            "billing_period_end",
+            "total_credits",
+            "credit_type",
+            "credit_id",
+            "credit_name",
+            "credit_full_name"
+          ]
+        },
+        "gcp_v1_exact_sidecar": {
+          "column_count": 7,
+          "columns": [
+            "row_index",
+            "invoice_month",
+            "cost_exact",
+            "total_credits_exact",
+            "net_cost_exact",
+            "cost_at_list_exact",
+            "is_month_complete"
+          ]
+        }
+      }
+    },
+    "aws": {
+      "cur_profiles": [
+        "aws.cur2.v1",
+        "aws.cur_legacy.v1"
+      ],
+      "invoicing_profiles": [
+        "aws.invoicing.summaries.v2"
+      ],
+      "directional_profiles": [
+        "aws.ce.monthly_fallback.v2",
+        "aws.ce.commitments_13m.v2"
+      ],
+      "auxiliary_profiles": [
+        "aws.commitment.inventory.v2"
+      ],
+      "materialize_legacy_csv": false,
+      "wire_normalizations": {
+        "string_decimal_38_9_columns": [
+          "line_item_blended_rate",
+          "line_item_unblended_rate",
+          "line_item_net_unblended_rate",
+          "pricing_public_on_demand_rate",
+          "savings_plan_savings_plan_rate",
+          "reservation_number_of_reservations",
+          "reservation_total_reserved_units",
+          "reservation_total_reserved_normalized_units",
+          "reservation_units_per_reservation",
+          "reservation_normalized_units_per_reservation",
+          "savings_plan_amortized_upfront_commitment_for_billing_period"
+        ],
+        "string_timestamp_columns": [
+          "reservation_start_time",
+          "reservation_end_time",
+          "savings_plan_start_time",
+          "savings_plan_end_time"
+        ],
+        "manual_discount_compat_limitation_code": "AWS_CUR_MANUAL_DISCOUNT_COMPAT"
+      },
+      "anti_double_counting": {
+        "standalone_discount_line_item_types": [
+          "EdpDiscount",
+          "PrivateRateDiscount",
+          "BundledDiscount",
+          "SppDiscount",
+          "DistributorDiscount"
+        ],
+        "cash_commitment_fee_line_item_types": [
+          "RIFee",
+          "Fee",
+          "SavingsPlanRecurringFee",
+          "SavingsPlanUpfrontFee",
+          "SavingsPlanNegation"
+        ],
+        "rules": [
+          "Never sum line_item_unblended_cost and line_item_net_unblended_cost together.",
+          "Cash Invoice tie-out sums line_item_unblended_cost across all line_item_line_item_type values.",
+          "When using line_item_net_unblended_cost, exclude standalone discount rows (EdpDiscount, PrivateRateDiscount, BundledDiscount, SppDiscount, DistributorDiscount).",
+          "Never sum RIFee / SavingsPlanRecurringFee cash fees with amortized reservation_effective_cost / savings_plan_savings_plan_effective_cost covered usage.",
+          "Isolate aws.ce.monthly_fallback.v2 and aws.ce.commitments_13m.v2 (invoice_reconcilable: false) from legal Invoice tie-out."
+        ]
+      },
+      "tie_out_invariants": {
+        "relative_tolerance_ratio": "0.0001",
+        "absolute_tolerance_by_currency": {
+          "DEFAULT": "0.05",
+          "USD": "0.05",
+          "BRL": "0.10"
+        }
+      }
+    }
+  }
+}

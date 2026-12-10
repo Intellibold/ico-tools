@@ -10,9 +10,33 @@ Customer-facing tools and scripts used to extract cloud billing and usage data f
 
 ## Overview
 
-This repository contains scripts, queries, and supporting utilities that help customers extract billing, usage, pricing, invoice, discount, commitment, reservation, and related cost management data from supported cloud providers.
+This repository contains zero-`pip`, single-file **Customer**-facing control-plane scripts that extract up to 36 complete calendar months of granular, **Invoice**-reconcilable **Billing Exports**, commitment economics, and pricing data across **Microsoft Azure**, **Google Cloud Platform**, and **Amazon Web Services**.
 
-The tools are intended to be executed by the customer in the customer's own cloud tenant, subscription, account, billing account, project, or equivalent environment. Unless explicitly configured by the customer, these tools do not transmit customer billing data to Intellibold or to any third party.
+The tools are intended to be executed by the **Customer** in the **Customer**'s own cloud tenant, subscription, account, billing account, project, or Cloud Shell environment. Unless explicitly configured by the **Customer**, these tools do not transmit **Customer** billing data to Intellibold or to any third party.
+
+### v2 Storage-First Architecture
+
+`ico-tools` v2 standardizes all three **Hyperscaler** collectors on a storage-first Cloud Shell control plane:
+
+- **Server-side Parquet (Snappy) staging:** Collectors orchestrate native server-side exports directly into **Customer**-owned BYO object storage (`<dest>/<run_id>/`), keeping Cloud Shell `$HOME` usage below `50 MB` and supporting `--resume <dest>/<run_id>` via remote `checkpoint.json`.
+- **Minimal, auditable IAM footprint:** Zero bucket/container-creation code and zero automatic deletion of **Customer** billing data (`handoff.cleanup_not_performed: true`).
+- **Pre-flight-guarded direct fallback:** Small read-only environments can run `--mode direct` strictly below hard Cloud Shell ceilings (`13m` / `100 MB` Azure, `500k rows` / `400 MB` GCP, `500 MB` + `2×` free disk AWS).
+- **Unified `manifest.json` (`schema_version: "2.0"`):** Every run emits a self-describing manifest with inline file inventories, zero-download cloud checksums, canonical `schema_profile` IDs, `coverage_gaps[]`, and `limitations[]`.
+- **Explicit Channel Partner & legal safeguards:** Detecting non-contracted/pro-forma **Channel Partner** topologies requires explicit confirmation (or `--allow-channel-partner`), stamps `commercial_pricing_valid: false`, and emits a `critical` limitation. `--non-interactive` never implicitly waives `--skip-disclaimer`.
+
+### Documentation
+
+- [LIMITATIONS.md](LIMITATIONS.md) — **Customer**-facing reference for all 33 canonical `<HYPERSCALER>_*` limitation codes and 34 `doc_anchor` targets (why they occur and how to remediate or backfill).
+- [MANIFEST_SCHEMA.md](MANIFEST_SCHEMA.md) — Public `manifest.json` (`schema_version: "2.0"`) contract and canonical 20-ID `schema_profile` registry.
+- [TESTING.md](TESTING.md) — Tier 1 local/CI verification commands, shared test harness extension contract, and Tier 2 manual Cloud Shell verification checklist.
+
+### Legacy v1 Fallback (`v1.0.0`)
+
+In-flight legacy v1 **Engagements** that require the pre-v2 scripts (`scripts/azure_collect.sh` and `scripts/gcp_collect.sh` with legacy positional arguments) can pin to the immutable annotated tag [`v1.0.0`](../../releases/tag/v1.0.0) (commit `72a1795`):
+
+```bash
+git clone --branch v1.0.0 --depth 1 https://github.com/radiare-innovation/ico-tools.git
+```
 
 ## Customer data and privacy position
 

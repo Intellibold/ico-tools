@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright 2026 Intellibold. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shell-lint:
+    name: Shell syntax & ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check bash syntax (bash -n)
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          for script in "${scripts[@]}"; do
+            echo "Checking syntax: $script"
+            bash -n "$script"
+          done
+
+      - name: Run ShellCheck
+        run: |
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          shellcheck "${scripts[@]}"
+
+  python-tests:
+    name: Python ${{ matrix.python-version }} (stdlib unittest & privacy lint)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run stdlib unit & contract tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Run privacy regex lint
+        run: python -m tests.privacy_lint .

@@ -30,6 +30,27 @@ The tools are intended to be executed by the **Customer** in the **Customer**'s 
 - [MANIFEST_SCHEMA.md](MANIFEST_SCHEMA.md) — Public `manifest.json` (`schema_version: "2.0"`) contract and canonical 20-ID `schema_profile` registry.
 - [TESTING.md](TESTING.md) — Tier 1 local/CI verification commands, shared test harness extension contract, and Tier 2 manual Cloud Shell verification checklist.
 
+### Amazon Web Services (`scripts/aws_collect.sh`)
+
+Extracts up to 36 complete calendar months of AWS **Billing Exports** (CUR 2.0 via `bcm-data-exports` or Legacy CUR) from AWS CloudShell or a local workstation with zero `pip` dependencies:
+
+- **Control-plane pinning & topology detection:** Pins billing, Organizations, Data Exports, Invoicing, Savings Plans, and Cost Explorer calls to `us-east-1`; classifies `org_management`, `org_member`, `standalone_direct`, `billing_transfer`, and `channel_partner_pro_forma` (requiring confirmation or `--allow-channel-partner` on pro-forma **Channel Partner** views).
+- **Manifest-first server-side snapshot:** Resolves files strictly from each period's active `*-Manifest.json` (excluding orphaned `CREATE_NEW_REPORT` objects), server-side copies `< 5 GB` objects via `aws s3api copy-object --checksum-algorithm SHA256` with unencoded Hive `BILLING_PERIOD=YYYY-MM` keys, branches `>= 5 GB` objects to multipart `aws s3 cp`, and supports `--resume` via remote `checkpoint.json`.
+- **Zero-cost defaults & opt-in Cost Explorer:** Collects free 36-month `invoicing:ListInvoiceSummaries` (`control_totals`) and free global Savings Plans + enabled-region EC2/RDS RI inventories by default while making **zero paid Cost Explorer calls** unless `--fallback-cost-explorer` or `--include-ce-commitments` is explicitly passed.
+
+```bash
+# Dry-run discovery and BYO S3 pre-flight
+bash scripts/aws_collect.sh --dry-run --dest s3://example-bucket/staging --months 36
+
+# Non-interactive 36-month storage-mode snapshot
+bash scripts/aws_collect.sh --dest s3://example-bucket/staging --months 36 \
+  --non-interactive --skip-disclaimer --skip-acl-review
+
+# Resume an interrupted run from remote checkpoint.json
+bash scripts/aws_collect.sh --resume s3://example-bucket/staging/<run_id> \
+  --non-interactive --skip-disclaimer --skip-acl-review
+```
+
 ### Legacy v1 Fallback (`v1.0.0`)
 
 In-flight legacy v1 **Engagements** that require the pre-v2 scripts (`scripts/azure_collect.sh` and `scripts/gcp_collect.sh` with legacy positional arguments) can pin to the immutable annotated tag [`v1.0.0`](../../releases/tag/v1.0.0) (commit `72a1795`):

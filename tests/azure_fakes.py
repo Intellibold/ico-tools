@@ -62,6 +62,7 @@ class FakeAzureBackend:
         storage_accounts: Optional[List[Dict[str, Any]]] = None,
         containers: Optional[Dict[str, bool]] = None,
         rp_state: str = "Registered",
+        data_plane_403: bool = False,
         reservation_orders: Optional[List[Dict[str, Any]]] = None,
         reservations: Optional[List[Dict[str, Any]]] = None,
         savings_plan_orders: Optional[List[Dict[str, Any]]] = None,
@@ -69,11 +70,15 @@ class FakeAzureBackend:
         commitment_403: bool = False,
         reservation_summaries: Optional[List[Dict[str, Any]]] = None,
         benefit_utilization: Optional[List[Dict[str, Any]]] = None,
-        export_put_hook: Optional[Callable[[str, Dict[str, Any]], Optional[CmdResult]]] = None,
-        export_run_hook: Optional[Callable[[str, str, Dict[str, Any]], Optional[CmdResult]]] = None,
+        export_put_hook: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
+        export_run_hook: Optional[Callable[[str, str, Dict[str, Any]], Any]] = None,
         run_history_hook: Optional[Callable[[str, int], Optional[List[Dict[str, Any]]]]] = None,
         empty_months: Optional[Sequence[str]] = None,
         data_not_available_months: Optional[Sequence[str]] = None,
+        failed_months: Optional[Sequence[str]] = None,
+        timeout_months: Optional[Sequence[str]] = None,
+        corrupt_manifest_months: Optional[Sequence[str]] = None,
+        missing_row_count_months: Optional[Sequence[str]] = None,
         use_blob_path_field: bool = False,
         direct_http_handler: Optional[Callable[..., HttpResponse]] = None,
     ) -> None:
@@ -154,6 +159,7 @@ class FakeAzureBackend:
         )
         self.containers = containers if containers is not None else {CONTAINER_NAME: True}
         self.rp_state = rp_state
+        self.data_plane_403 = data_plane_403
         self.reservation_orders = reservation_orders if reservation_orders is not None else []
         self.reservations = reservations if reservations is not None else []
         self.savings_plan_orders = savings_plan_orders if savings_plan_orders is not None else []
@@ -166,6 +172,10 @@ class FakeAzureBackend:
         self.run_history_hook = run_history_hook
         self.empty_months = set(empty_months or [])
         self.data_not_available_months = set(data_not_available_months or [])
+        self.failed_months = set(failed_months or [])
+        self.timeout_months = set(timeout_months or [])
+        self.corrupt_manifest_months = set(corrupt_manifest_months or [])
+        self.missing_row_count_months = set(missing_row_count_months or [])
         self.use_blob_path_field = use_blob_path_field
         self.direct_http_handler = direct_http_handler
 
@@ -207,6 +217,24 @@ class FakeAzureBackend:
         body: Optional[bytes] = None,
         timeout: Optional[float] = None,
     ) -> HttpResponse:
+        if self.direct_http_handler is not None and (
+            "generateCostDetailsReport" in url
+            or "/operations/" in url
+            or "/ops/" in url
+            or not url.startswith("https://management.azure.com")
+        ):
+            return self.direct_http_handler(method, url, headers=headers, body=body, timeout=timeout)
+        if url.startswith("https://management.azure.com"):
+            auth = ""
+            if headers:
+                for k, v in headers.items():
+                    if k.lower() == "authorization":
+                        auth = v
+                        break
+            if not auth.startswith("Bearer "):
+                return HttpResponse(401, b'{"error":{"code":"AuthenticationFailed","message":"Missing bearer token"}}')
+            parsed_body = json.loads(body.decode("utf-8")) if body else None
+            return self._handle_arm_http(method.upper(), url, parsed_body)
         if self.direct_http_handler is not None:
             return self.direct_http_handler(method, url, headers=headers, body=body, timeout=timeout)
         return HttpResponse(404, b'{"error":"unexpected http call"}')
@@ -249,13 +277,21 @@ class FakeAzureBackend:
             if len(cmd) > 3 and cmd[3] == "list":
                 return CmdResult(0, "Principal  Role\nadmin@example.com  Contributor\n")
             if len(cmd) > 3 and cmd[3] == "create":
-                return CmdResult(0, json.dumps({"id": "/roleAssignment/1"}))
+                raise AssertionError(f"Collector must never invoke mutating IAM command: {cmd!r}")
         if sub[:2] == ("provider", "show"):
             return CmdResult(0, json.dumps({"registrationState": self.rp_state}))
         if sub[:3] == ("storage", "account", "list"):
             return CmdResult(0, json.dumps(self.storage_accounts))
         if sub[:3] == ("storage", "container", "exists"):
             cname = self._flag_val(cmd, "--name") or ""
+            auth_mode = self._flag_val(cmd, "--auth-mode")
+            if self.data_plane_403 and auth_mode == "login":
+                return CmdResult(
+                    1,
+                    "",
+                    "ERROR: You do not have the required permissions needed to perform this operation. "
+                    "ErrorCode: AuthorizationPermissionMismatch (403 Forbidden)",
+                )
             return CmdResult(0, json.dumps({"exists": bool(self.containers.get(cname, False))}))
         if sub[:3] == ("storage", "account", "keys"):
             return CmdResult(0, json.dumps([]))
@@ -324,26 +360,29 @@ class FakeAzureBackend:
             },
         }
         blob_key = "blobPath" if self.use_blob_path_field else "blobName"
-        native_manifest = {
+        blob_entry: Dict[str, Any] = {
+            blob_key: data_blob,
+            "byteCount": byte_count,
+        }
+        native_manifest: Dict[str, Any] = {
             "manifestVersion": "2024-04-01",
             "byteCount": byte_count,
             "blobCount": 1,
-            "dataRowCount": row_count,
             "exportConfig": {
                 "exportName": export_name,
                 "dataVersion": props["definition"]["dataSet"]["configuration"]["dataVersion"],
                 "type": props["definition"]["type"],
             },
-            "blobs": [
-                {
-                    blob_key: data_blob,
-                    "byteCount": byte_count,
-                    "dataRowCount": row_count,
-                }
-            ],
+            "blobs": [blob_entry],
             "runInfo": {"executionId": exec_id, "status": "Completed"},
         }
-        mbytes = json.dumps(native_manifest).encode("utf-8")
+        if ym not in self.missing_row_count_months:
+            blob_entry["dataRowCount"] = row_count
+            native_manifest["dataRowCount"] = row_count
+        if ym in self.corrupt_manifest_months:
+            mbytes = b"{not-valid-json"
+        else:
+            mbytes = json.dumps(native_manifest).encode("utf-8")
         self.blobs[manifest_blob] = mbytes
         self.blob_meta[manifest_blob] = {
             "name": manifest_blob,
@@ -355,7 +394,27 @@ class FakeAzureBackend:
             },
         }
 
-    def _handle_rest(self, method: str, url: str, body: Optional[Dict[str, Any]]) -> CmdResult:
+    def _handle_arm_http(self, method: str, url: str, body: Optional[Dict[str, Any]]) -> HttpResponse:
+        res = self._handle_rest(method, url, body)
+        if isinstance(res, HttpResponse):
+            return res
+        if res.returncode == 0:
+            return HttpResponse(200, (res.stdout or "{}").encode("utf-8"))
+        err = res.stderr or res.stdout or ""
+        status = 500
+        if "404" in err or "NotFound" in err:
+            status = 404
+        elif "403" in err or "Forbidden" in err or "AuthorizationFailed" in err:
+            status = 403
+        elif "400" in err or "BadRequest" in err:
+            status = 400
+        elif "429" in err or "TooManyRequests" in err:
+            status = 429
+        elif "503" in err:
+            status = 503
+        return HttpResponse(status, err.encode("utf-8"))
+
+    def _handle_rest(self, method: str, url: str, body: Optional[Dict[str, Any]]) -> Any:
         parsed = urllib.parse.urlparse(url)
         path = parsed.path
 
@@ -394,16 +453,25 @@ class FakeAzureBackend:
                         return hook_res
                 self.export_runs.append((exp_name, ym, body or {}))
                 exec_id = f"exec-{exp_name}-{ym}"
+                if ym in self.failed_months:
+                    run_status = "Failed"
+                elif ym in self.timeout_months:
+                    run_status = "Timeout"
+                elif ym in self.data_not_available_months:
+                    run_status = "DataNotAvailable"
+                else:
+                    run_status = "Completed"
                 self.queued_runs.setdefault(exp_name, {})[ym] = {
                     "name": exec_id,
                     "properties": {
-                        "status": "DataNotAvailable" if ym in self.data_not_available_months else "Completed",
+                        "status": run_status,
                         "startDate": f"{start_d}T00:00:00Z",
                         "endDate": f"{end_d}T23:59:59Z",
                         "submittedTime": "2026-12-10T12:01:00Z",
+                        "error": {"message": f"Simulated {run_status}"} if run_status in ("Failed", "Timeout") else None,
                     },
                 }
-                if ym not in self.data_not_available_months:
+                if run_status == "Completed":
                     self._stage_export_output(exp_name, ym, start_d, end_d, exec_id)
                 return CmdResult(0, "{}")
             if tail.endswith("/runHistory") and method == "GET":

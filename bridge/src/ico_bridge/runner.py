@@ -124,6 +124,12 @@ def run_bridge(
     cp_banner = CHANNEL_PARTNER_BANNER if cp_active else None
     tool_block = manifest.get("tool") if isinstance(manifest.get("tool"), dict) else {}
 
+    rec_hints = (
+        dict(manifest["reconciliation_hints"])
+        if isinstance(manifest.get("reconciliation_hints"), dict)
+        else None
+    )
+
     summary_path: Optional[Path] = None
     result = BridgeResult(
         hyperscaler=hyperscaler,
@@ -142,6 +148,7 @@ def run_bridge(
         limitations=tuple(manifest.get("limitations") or ()),
         coverage_gaps=tuple(manifest.get("coverage_gaps") or ()),
         summary_path=None,
+        reconciliation_hints=rec_hints,
     )
 
     if opts.write_summary:
@@ -167,6 +174,7 @@ def run_bridge(
             limitations=result.limitations,
             coverage_gaps=result.coverage_gaps,
             summary_path=summary_path,
+            reconciliation_hints=result.reconciliation_hints,
         )
 
     return result

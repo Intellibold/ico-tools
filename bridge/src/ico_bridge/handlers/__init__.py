@@ -67,12 +67,16 @@ def registered_hyperscalers() -> Tuple[str, ...]:
 
 
 def register_builtin_handlers() -> None:
-    """Register built-in Hyperscaler handlers if not already registered.
-
-    #39 extends this function by importing and registering GcpBridgeHandler
-    and AwsBridgeHandler alongside AzureBridgeHandler.
-    """
+    """Register built-in Hyperscaler handlers if not already registered."""
     if "azure" not in _HANDLERS:
         from ico_bridge.handlers.azure import AzureBridgeHandler
 
         register_handler(AzureBridgeHandler())
+    if "gcp" not in _HANDLERS:
+        from ico_bridge.handlers.gcp import GcpBridgeHandler
+
+        register_handler(GcpBridgeHandler())
+    if "aws" not in _HANDLERS:
+        from ico_bridge.handlers.aws import AwsBridgeHandler
+
+        register_handler(AwsBridgeHandler())

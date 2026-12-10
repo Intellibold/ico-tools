@@ -1,0 +1,471 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copyright 2026 Intellibold. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+
+"""Contract tests for the GCP operator bridge handler (gcp.billing.detailed.v2 / standard.v2)."""
+
+from __future__ import annotations
+
+import csv
+from decimal import Decimal
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+import pytest
+
+from ico_bridge import BridgeOptions, ReconciliationError, run_bridge
+from conftest import make_azure_manifest, write_manifest, write_parquet_from_sql
+
+
+def make_gcp_manifest(
+    datasets: Sequence[Dict[str, Any]],
+    *,
+    status: str = "complete",
+    start_month: str = "2025-03",
+    end_month: str = "2025-03",
+    currency_codes: Sequence[str] = ("BRL",),
+    control_totals: Optional[Dict[str, Any]] = None,
+    limitations: Sequence[Dict[str, Any]] = (),
+    coverage_gaps: Sequence[Dict[str, Any]] = (),
+    is_channel_partner: bool = False,
+    commercial_pricing_valid: bool = True,
+) -> Dict[str, Any]:
+    manifest = make_azure_manifest(
+        datasets,
+        status=status,
+        contract_topology="gcp_reseller" if is_channel_partner else "gcp_direct",
+        is_channel_partner=is_channel_partner,
+        commercial_pricing_valid=commercial_pricing_valid,
+        currency_codes=currency_codes,
+        limitations=limitations,
+        coverage_gaps=coverage_gaps,
+        control_totals=control_totals,
+        hyperscaler="gcp",
+    )
+    manifest["tool"]["name"] = "gcp_collect.sh"
+    manifest["scope"]["billing_account_id"] = "000000-000000-000000"
+    manifest["requested_window"] = {
+        "start_month": start_month,
+        "end_month": end_month,
+        "months": 1,
+        "include_current_month": False,
+    }
+    manifest["actual_coverage"] = {
+        "usage_start_month": start_month,
+        "usage_end_month": end_month,
+        "covered_months": [start_month] if start_month == end_month else [start_month, end_month],
+        "missing_months": [],
+    }
+    manifest["handoff"]["destination_uri"] = "gs://example-bucket/run-synthetic-001"
+    return manifest
+
+
+def _gcp_dataset_entry(
+    rel_path: str,
+    size: int,
+    *,
+    name: str = "usage_billing",
+    schema_profile: str = "gcp.billing.detailed.v2",
+    period: str = "2025-03",
+    row_count: int = 1,
+) -> Dict[str, Any]:
+    return {
+        "name": name,
+        "kind": "usage",
+        "billing_basis": "actual",
+        "invoice_reconcilable": True,
+        "schema_profile": schema_profile,
+        "format": "parquet",
+        "compression": "snappy",
+        "status": "complete",
+        "window_covered": {"start_month": period, "end_month": period},
+        "row_count": row_count,
+        "total_bytes": size,
+        "file_count": 1,
+        "files": [
+            {
+                "path": rel_path,
+                "period": period,
+                "bytes": size,
+                "row_count": row_count,
+                "checksum": {"algorithm": "crc32c", "value": "AAAAAA=="},
+            }
+        ],
+    }
+
+
+def test_gcp_invoice_month_filtering_exact_decimals_and_brl_gating(tmp_path: Path) -> None:
+    """GCP bridge filters by invoice.month (keeping Pacific-cutoff rows), uses DECIMAL(38,9) *_exact,
+    gates cost_brl strictly to currency='BRL', and warns loudly on non-BRL currencies."""
+    run_dir = tmp_path / "run_gcp"
+    out_dir = tmp_path / "out_gcp"
+    rel = "datasets/usage_billing/2025-03/part-000.parquet"
+
+    # Row 1: usage_start_time is 2025-02-28 23:30:00 UTC (Pacific cutoff -> invoice.month = '202503'), currency BRL.
+    #        MUST BE KEPT because filtering is strictly by invoice.month, NOT DATE(usage_start_time).
+    # Row 2: invoice.month = '202503', currency USD -> MUST BE KEPT, cost_brl MUST BE NULL/empty, triggers non-BRL warning.
+    # Row 3: invoice.month = '202502' (outside requested_window 2025-03..2025-03) -> MUST BE EXCLUDED.
+    size = write_parquet_from_sql(
+        run_dir / rel,
+        """
+        SELECT * FROM (
+            VALUES
+            (
+                {'month': '202503', 'publisher_type': 'GOOGLE'},
+                '000000-000000-000000',
+                {'id': '6F81-5844-456A', 'description': 'Compute Engine'},
+                {'id': '0000-0000-0001', 'description': 'N2 Instance Core'},
+                {'id': 'example-project-1', 'name': 'Example Project', 'number': '123456789012',
+                 'labels': [{'key': 'env', 'value': 'prod'}]},
+                TIMESTAMP '2025-02-28 23:30:00',
+                TIMESTAMP '2025-03-01 00:30:00',
+                'BRL',
+                5.000000000::DOUBLE,
+                'regular',
+                {'amount': 10.0, 'unit': 'seconds'},
+                100.123456789::DOUBLE,
+                CAST('100.123456789' AS DECIMAL(38,9)),
+                [{'id': 'CRED-1', 'name': 'Sustained Use', 'full_name': 'SUD', 'type': 'SUSTAINED_USAGE_DISCOUNT', 'amount': -10.123456789::DOUBLE}],
+                CAST('-10.123456789' AS DECIMAL(38,9)),
+                CAST('90.000000000' AS DECIMAL(38,9)),
+                CAST('120.500000000' AS DECIMAL(38,9))
+            ),
+            (
+                {'month': '202503', 'publisher_type': 'GOOGLE'},
+                '000000-000000-000000',
+                {'id': '6F81-5844-456A', 'description': 'Compute Engine'},
+                {'id': '0000-0000-0002', 'description': 'N2 Instance Ram'},
+                {'id': 'example-project-1', 'name': 'Example Project', 'number': '123456789012',
+                 'labels': [{'key': 'env', 'value': 'prod'}]},
+                TIMESTAMP '2025-03-15 10:00:00',
+                TIMESTAMP '2025-03-15 11:00:00',
+                'USD',
+                1.000000000::DOUBLE,
+                'regular',
+                {'amount': 20.0, 'unit': 'byte-seconds'},
+                50.000000001::DOUBLE,
+                CAST('50.000000001' AS DECIMAL(38,9)),
+                []::STRUCT(id VARCHAR, name VARCHAR, full_name VARCHAR, type VARCHAR, amount DOUBLE)[],
+                CAST('0.000000000' AS DECIMAL(38,9)),
+                CAST('50.000000001' AS DECIMAL(38,9)),
+                CAST('55.000000001' AS DECIMAL(38,9))
+            ),
+            (
+                {'month': '202502', 'publisher_type': 'GOOGLE'},
+                '000000-000000-000000',
+                {'id': '6F81-5844-456A', 'description': 'Compute Engine'},
+                {'id': '0000-0000-0003', 'description': 'Old Month SKU'},
+                {'id': 'example-project-1', 'name': 'Example Project', 'number': '123456789012',
+                 'labels': [{'key': 'env', 'value': 'prod'}]},
+                TIMESTAMP '2025-02-15 10:00:00',
+                TIMESTAMP '2025-02-15 11:00:00',
+                'BRL',
+                5.000000000::DOUBLE,
+                'regular',
+                {'amount': 5.0, 'unit': 'seconds'},
+                999.0::DOUBLE,
+                CAST('999.000000000' AS DECIMAL(38,9)),
+                []::STRUCT(id VARCHAR, name VARCHAR, full_name VARCHAR, type VARCHAR, amount DOUBLE)[],
+                CAST('0.000000000' AS DECIMAL(38,9)),
+                CAST('999.000000000' AS DECIMAL(38,9)),
+                CAST('999.000000000' AS DECIMAL(38,9))
+            )
+        ) AS t(
+            invoice, billing_account_id, service, sku, project,
+            usage_start_time, usage_end_time, currency, currency_conversion_rate,
+            cost_type, usage, cost, cost_exact, credits, total_credits_exact,
+            net_cost_exact, cost_at_list_exact
+        )
+        """,
+    )
+
+    manifest = make_gcp_manifest(
+        [_gcp_dataset_entry(rel, size, row_count=3)],
+        start_month="2025-03",
+        end_month="2025-03",
+        currency_codes=("BRL", "USD"),
+    )
+    m_path = write_manifest(run_dir, manifest)
+
+    result = run_bridge(m_path, out_dir)
+    assert result.hyperscaler == "gcp"
+    assert len(result.outputs) == 1
+    out_art = result.outputs[0]
+    assert out_art.path.name == "gcp_usage_v1_compat.csv"
+    assert out_art.row_count == 2  # Row 3 (202502) excluded; Pacific-cutoff Row 1 kept!
+
+    with out_art.path.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+
+    assert len(rows) == 2
+    by_sku = {r["sku_id"]: r for r in rows}
+    assert set(by_sku.keys()) == {"0000-0000-0001", "0000-0000-0002"}
+
+    # Row 1: BRL row keeps Pacific-cutoff usage_start_time, exact DECIMAL(38,9), and cost_brl == cost_exact
+    r_brl = by_sku["0000-0000-0001"]
+    assert r_brl["invoice_month"] == "202503"
+    assert r_brl["currency"] == "BRL"
+    assert Decimal(r_brl["cost_exact"]) == Decimal("100.123456789")
+    assert Decimal(r_brl["cost_brl"]) == Decimal("100.123456789")
+    assert Decimal(r_brl["total_credits_exact"]) == Decimal("-10.123456789")
+    assert Decimal(r_brl["total_credits"]) == Decimal("-10.123456789")
+    assert Decimal(r_brl["net_cost_exact"]) == Decimal("90.000000000")
+    assert Decimal(r_brl["cost_at_list_exact"]) == Decimal("120.500000000")
+    assert r_brl["project_hierarchy"] == "env=prod"
+    assert r_brl["credit_type"] == "SUSTAINED_USAGE_DISCOUNT"
+
+    # Row 2: USD row MUST have empty/NULL cost_brl and exact cost_exact
+    r_usd = by_sku["0000-0000-0002"]
+    assert r_usd["invoice_month"] == "202503"
+    assert r_usd["currency"] == "USD"
+    assert r_usd["cost_brl"] == ""
+    assert Decimal(r_usd["cost_exact"]) == Decimal("50.000000001")
+    assert Decimal(r_usd["net_cost_exact"]) == Decimal("50.000000001")
+
+    # Loud non-BRL warning emitted
+    assert any("USD" in w and "cost_brl" in w for w in result.warnings)
+    brl_check = next(c for c in result.tie_out_checks if c.name == "gcp_brl_currency_gate")
+    assert brl_check.status == "warn"
+    assert "USD" in brl_check.details["non_brl_currencies"]
+
+
+def test_gcp_credits_explosion_and_control_totals_parity_pass_and_fail(tmp_path: Path) -> None:
+    """GCP bridge verifies exact DECIMAL(38,9) parity for exploded credits[] and manifest.control_totals,
+    failing loudly on any non-zero delta."""
+    run_dir = tmp_path / "run_gcp_parity"
+    out_dir = tmp_path / "out_gcp_parity"
+    rel = "datasets/usage_billing/2025-03/part-000.parquet"
+
+    size = write_parquet_from_sql(
+        run_dir / rel,
+        """
+        SELECT
+            {'month': '202503'} AS invoice,
+            '000000-000000-000000' AS billing_account_id,
+            {'id': 'SVC-1', 'description': 'BigQuery'} AS service,
+            {'id': 'SKU-1', 'description': 'Analysis'} AS sku,
+            {'id': 'example-proj', 'name': 'Example', 'number': '123456789012',
+             'labels': []::STRUCT("key" VARCHAR, "value" VARCHAR)[]} AS project,
+            TIMESTAMP '2025-03-10 00:00:00' AS usage_start_time,
+            TIMESTAMP '2025-03-10 01:00:00' AS usage_end_time,
+            'BRL' AS currency,
+            5.0::DOUBLE AS currency_conversion_rate,
+            'regular' AS cost_type,
+            {'amount': 1.0, 'unit': 'bytes'} AS usage,
+            200.50::DOUBLE AS cost,
+            CAST('200.500000000' AS DECIMAL(38,9)) AS cost_exact,
+            [
+                {'id': 'C1', 'name': 'CUD', 'full_name': 'CUD 1', 'type': 'COMMITTED_USAGE_DISCOUNT', 'amount': -20.25::DOUBLE},
+                {'id': 'C2', 'name': 'Promo', 'full_name': 'Promo 1', 'type': 'PROMOTION', 'amount': -5.25::DOUBLE}
+            ] AS credits,
+            CAST('-25.500000000' AS DECIMAL(38,9)) AS total_credits_exact,
+            CAST('175.000000000' AS DECIMAL(38,9)) AS net_cost_exact,
+            CAST('250.000000000' AS DECIMAL(38,9)) AS cost_at_list_exact
+        """,
+    )
+
+    good_ct = {
+        "source": "bigquery_preflight_numeric_probe",
+        "per_month": [
+            {
+                "invoice_month": "2025-03",
+                "row_count": 1,
+                "partial_month_warning": None,
+                "by_currency": [
+                    {
+                        "currency": "BRL",
+                        "row_count": 1,
+                        "gross_cost_exact": "200.500000000",
+                        "total_credits_exact": "-25.500000000",
+                        "net_cost_exact": "175.000000000",
+                        "cost_at_list_exact": "250.000000000",
+                    }
+                ],
+            }
+        ],
+    }
+
+    manifest = make_gcp_manifest(
+        [_gcp_dataset_entry(rel, size, schema_profile="gcp.billing.standard.v2", row_count=1)],
+        control_totals=good_ct,
+    )
+    m_path = write_manifest(run_dir, manifest)
+
+    result = run_bridge(m_path, out_dir)
+    credits_check = next(c for c in result.tie_out_checks if c.name == "gcp_credits_explosion_parity")
+    assert credits_check.status == "pass"
+    assert Decimal(credits_check.details["delta"]) == Decimal("0.000000000")
+    assert Decimal(credits_check.details["exploded_credits_total"]) == Decimal("-25.500000000")
+
+    ct_check = next(c for c in result.tie_out_checks if c.name == "gcp_control_totals_parity")
+    assert ct_check.status == "pass"
+    assert ct_check.details["compared"][0]["deltas"] == {
+        "gross_cost_exact": "0.000000000",
+        "total_credits_exact": "0.000000000",
+        "net_cost_exact": "0.000000000",
+        "cost_at_list_exact": "0.000000000",
+    }
+
+    # Sub-cent (0.000000001) control_totals drift must fail loudly with ReconciliationError.
+    bad_ct = json.loads(json.dumps(good_ct))
+    bad_ct["per_month"][0]["by_currency"][0]["net_cost_exact"] = "175.000000001"
+    m_bad = write_manifest(
+        run_dir,
+        make_gcp_manifest(
+            [_gcp_dataset_entry(rel, size, schema_profile="gcp.billing.standard.v2", row_count=1)],
+            control_totals=bad_ct,
+        ),
+    )
+    with pytest.raises(ReconciliationError) as exc_info:
+        run_bridge(m_bad, tmp_path / "out_bad_ct")
+    assert "control_totals" in str(exc_info.value)
+
+    # Exploded credits[] mismatch vs total_credits_exact must fail loudly.
+    bad_cred_dir = tmp_path / "run_gcp_bad_cred"
+    bad_size = write_parquet_from_sql(
+        bad_cred_dir / rel,
+        """
+        SELECT
+            {'month': '202503'} AS invoice,
+            '000000-000000-000000' AS billing_account_id,
+            {'id': 'SVC-1', 'description': 'BigQuery'} AS service,
+            {'id': 'SKU-1', 'description': 'Analysis'} AS sku,
+            {'id': 'example-proj', 'name': 'Example', 'number': '123456789012',
+             'labels': []::STRUCT("key" VARCHAR, "value" VARCHAR)[]} AS project,
+            TIMESTAMP '2025-03-10 00:00:00' AS usage_start_time,
+            TIMESTAMP '2025-03-10 01:00:00' AS usage_end_time,
+            'BRL' AS currency,
+            5.0::DOUBLE AS currency_conversion_rate,
+            'regular' AS cost_type,
+            {'amount': 1.0, 'unit': 'bytes'} AS usage,
+            100.0::DOUBLE AS cost,
+            CAST('100.000000000' AS DECIMAL(38,9)) AS cost_exact,
+            [{'id': 'C1', 'name': 'CUD', 'full_name': 'CUD', 'type': 'COMMITTED_USAGE_DISCOUNT', 'amount': -10.0::DOUBLE}] AS credits,
+            CAST('-9.500000000' AS DECIMAL(38,9)) AS total_credits_exact,
+            CAST('90.500000000' AS DECIMAL(38,9)) AS net_cost_exact,
+            CAST('100.000000000' AS DECIMAL(38,9)) AS cost_at_list_exact
+        """,
+    )
+    m_bad_cred = write_manifest(
+        bad_cred_dir,
+        make_gcp_manifest([_gcp_dataset_entry(rel, bad_size, row_count=1)]),
+    )
+    with pytest.raises(ReconciliationError) as exc_info:
+        run_bridge(m_bad_cred, tmp_path / "out_bad_cred")
+    assert "credits[]" in str(exc_info.value)
+
+
+def test_gcp_incomplete_month_coverage_surfaced_and_excluded_from_pass_fail(tmp_path: Path) -> None:
+    """GCP_INCOMPLETE_MONTH_COVERAGE months are stamped is_month_complete=false, surfaced in
+    Reconciliation Sign-Off Pack checks, and excluded from pass/fail control_totals tie-out."""
+    run_dir = tmp_path / "run_gcp_inc"
+    out_dir = tmp_path / "out_gcp_inc"
+    rel = "datasets/usage_billing/part-000.parquet"
+
+    size = write_parquet_from_sql(
+        run_dir / rel,
+        """
+        SELECT * FROM (
+            VALUES
+            (
+                '202502', '000000-000000-000000', 'SKU-A', 'SVC-A', 'Compute', 'VM',
+                'example-proj', 'Example', '123456789012', '',
+                TIMESTAMP '2025-02-15 00:00:00', TIMESTAMP '2025-02-15 01:00:00',
+                'BRL', 5.0::DOUBLE, 'regular', 1.0::DOUBLE, 'hours',
+                CAST('100.000000000' AS DECIMAL(38,9)),
+                CAST('0.000000000' AS DECIMAL(38,9)),
+                CAST('100.000000000' AS DECIMAL(38,9)),
+                CAST('100.000000000' AS DECIMAL(38,9))
+            ),
+            (
+                '202503', '000000-000000-000000', 'SKU-B', 'SVC-A', 'Compute', 'VM',
+                'example-proj', 'Example', '123456789012', '',
+                TIMESTAMP '2025-03-10 00:00:00', TIMESTAMP '2025-03-10 01:00:00',
+                'BRL', 5.0::DOUBLE, 'regular', 1.0::DOUBLE, 'hours',
+                CAST('40.000000000' AS DECIMAL(38,9)),
+                CAST('0.000000000' AS DECIMAL(38,9)),
+                CAST('40.000000000' AS DECIMAL(38,9)),
+                CAST('40.000000000' AS DECIMAL(38,9))
+            )
+        ) AS t(
+            invoice_month, billing_account_id, sku_id, service_id, service_description, sku_description,
+            project_id, project_name, project_number, project_hierarchy,
+            usage_start_time, usage_end_time, currency, currency_conversion_rate, cost_type,
+            usage_amount, usage_unit, cost_exact, total_credits_exact, net_cost_exact, cost_at_list_exact
+        )
+        """,
+    )
+
+    limitation = {
+        "code": "GCP_INCOMPLETE_MONTH_COVERAGE",
+        "severity": "warning",
+        "dataset": "usage_billing",
+        "message": "Closed month 2025-03 ends at usage date 2025-03-10 (mid-backfill).",
+        "doc_anchor": "gcp-incomplete-month-backfill",
+    }
+    control_totals = {
+        "source": "bigquery_preflight_numeric_probe",
+        "per_month": [
+            {
+                "invoice_month": "2025-02",
+                "row_count": 1,
+                "partial_month_warning": None,
+                "by_currency": [
+                    {
+                        "currency": "BRL",
+                        "gross_cost_exact": "100.000000000",
+                        "total_credits_exact": "0.000000000",
+                        "net_cost_exact": "100.000000000",
+                        "cost_at_list_exact": "100.000000000",
+                    }
+                ],
+            },
+            {
+                "invoice_month": "2025-03",
+                "row_count": 1,
+                "partial_month_warning": "Closed month 2025-03 truncated at 2025-03-10.",
+                "by_currency": [
+                    {
+                        "currency": "BRL",
+                        # Deliberately differs from 40.00 to prove incomplete month is excluded from pass/fail tie-out.
+                        "gross_cost_exact": "999.000000000",
+                        "total_credits_exact": "0.000000000",
+                        "net_cost_exact": "999.000000000",
+                        "cost_at_list_exact": "999.000000000",
+                    }
+                ],
+            },
+        ],
+    }
+
+    manifest = make_gcp_manifest(
+        [_gcp_dataset_entry(rel, size, period="2025-03", row_count=2)],
+        status="partial",
+        start_month="2025-02",
+        end_month="2025-03",
+        control_totals=control_totals,
+        limitations=[limitation],
+    )
+    m_path = write_manifest(run_dir, manifest)
+
+    result = run_bridge(m_path, out_dir)
+    inc_check = next(c for c in result.tie_out_checks if c.name == "gcp_incomplete_month_coverage")
+    assert inc_check.status == "warn"
+    assert inc_check.details["incomplete_months"] == ["202503"]
+    assert inc_check.details["excluded_from_tie_out"] is True
+
+    ct_check = next(c for c in result.tie_out_checks if c.name == "gcp_control_totals_parity")
+    assert ct_check.status == "pass"
+    assert ct_check.details["excluded_incomplete_months"] == ["202503"]
+
+    with result.outputs[0].path.open("r", encoding="utf-8", newline="") as fh:
+        rows = {r["invoice_month"]: r for r in csv.DictReader(fh)}
+    assert rows["202502"]["is_month_complete"].lower() == "true"
+    assert rows["202503"]["is_month_complete"].lower() == "false"
+
+    summary = json.loads(result.summary_path.read_text(encoding="utf-8"))
+    assert summary["limitations"] == [limitation]
+

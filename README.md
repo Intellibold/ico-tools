@@ -38,6 +38,21 @@ In-flight legacy v1 **Engagements** that require the pre-v2 scripts (`scripts/az
 git clone --branch v1.0.0 --depth 1 https://github.com/radiare-innovation/ico-tools.git
 ```
 
+---
+
+## Optional Operator-Side Bridge CLI (`bridge/` — Strictly Separated from Zero-`pip` Collectors)
+
+> **Zero-`pip` collector guarantee:** The **Customer**-facing collectors in `scripts/` remain 100% standalone `bash` + stdlib `python3` scripts with **zero `pip install` requirements** and never import or depend on `bridge/`.
+
+`bridge/` provides an isolated, optional Python `3.11+` + DuckDB operator-side CLI (`ico-bridge`) for **Intellibold** delivery engineers running on local workstations or CI runners to convert downloaded v2 Parquet + `manifest.json` outputs into drop-in legacy v1 CSVs and generate a local **Reconciliation Sign-Off Pack** verification summary (`reconciliation_summary.json`) under a strict `< 2 GB` RAM ceiling:
+
+- **Microsoft Azure:** Emits `ActualCost`-only 63-column `03_azure_ingestion` CSV by default (`--include-amortized` writes a separate amortized CSV), handles `INT96` timestamps and `0001-01-01` date fallbacks, casts string exchange rates to `DECIMAL(18,10)`, and alias-coalesces mixed-case 65→63 columns.
+- **Google Cloud Platform:** Emits `invoice.month`-filtered v1-compatible CSV backed strictly by `DECIMAL(38,9)` `*_exact` columns, gates `cost_brl` strictly to `currency = 'BRL'` with a loud non-BRL warning, reconciles exploded `credits[].amount` against `total_credits_exact` and monthly `manifest.control_totals` (`0.00` diff), and surfaces `GCP_INCOMPLETE_MONTH_COVERAGE` months explicitly (excluded from pass/fail tie-out).
+- **Amazon Web Services:** Validates CUR 2.0 / Legacy CUR Parquet without materializing a legacy CSV, explicitly casts all 5 `String`-typed rate columns, RI unit/count fields, and `savings_plan_amortized_upfront_commitment_for_billing_period` to `DECIMAL(38,9)` and all 4 `String`-typed RI/SP dates to `TIMESTAMP`, enforces unblended vs. net-unblended and commitment anti-double-counting checks, ties out `(billing_period, bill_invoice_id)` against `invoice_summaries` (`<= 0.01%` or `<= $0.05 / R$ 0.10`), warns on `AWS_CUR_MANUAL_DISCOUNT_COMPAT`, and isolates directional Cost Explorer runs (`aws.ce.monthly_fallback.v2`) from **Invoice** tie-out.
+- **Reconciliation Sign-Off Pack Summary:** Writes `reconciliation_summary.json` surfacing tie-out deltas, `limitations[]`, `coverage_gaps[]`, and **Channel Partner** warnings verbatim across Azure, GCP, and AWS.
+
+See [bridge/README.md](bridge/README.md) for installation (`pip install -e ./bridge`), usage, and `pytest` verification instructions.
+
 ## Customer data and privacy position
 
 These tools may process commercially sensitive information, including cloud spend, resource usage, billing account metadata, invoice data, pricing data, discounts, commitments, reservation usage, savings plan usage, account identifiers, subscription identifiers, project identifiers, and resource metadata.

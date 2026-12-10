@@ -7,6 +7,7 @@
 """Schema and invariant validator for ico-tools manifest.json (schema_version: '2.0')."""
 
 import re
+from pathlib import Path, PurePosixPath
 from typing import Any, List, Mapping, Optional
 
 from tests.harness.registries import (
@@ -61,6 +62,29 @@ def _check_month(value: Any, path: str, errors: List[str], *, nullable: bool = F
 def _check_str(value: Any, path: str, errors: List[str], *, non_empty: bool = False) -> None:
     if not isinstance(value, str) or (non_empty and not value.strip()):
         errors.append(f"{path}: expected {'non-empty ' if non_empty else ''}string, got {value!r}")
+
+
+def _check_dataset_file_path(
+    value: Any,
+    dataset_name: Any,
+    field_path: str,
+    errors: List[str],
+) -> None:
+    if not isinstance(value, str) or not value.strip():
+        errors.append(f"{field_path}: expected non-empty string, got {value!r}")
+        return
+    if "\\" in value or PurePosixPath(value).is_absolute() or Path(value).is_absolute():
+        errors.append(f"{field_path}: must be a relative POSIX path, got {value!r}")
+        return
+    if ".." in value.split("/"):
+        errors.append(f"{field_path}: must not contain '..' path segments, got {value!r}")
+        return
+    if isinstance(dataset_name, str) and dataset_name.strip():
+        expected_prefix = f"datasets/{dataset_name}/"
+        if not value.startswith(expected_prefix) or not value[len(expected_prefix) :].strip("/"):
+            errors.append(
+                f"{field_path}: must start with {expected_prefix!r} and name a file within it, got {value!r}"
+            )
 
 
 def validate_manifest_v2(manifest: Mapping[str, Any]) -> List[str]:
@@ -248,7 +272,7 @@ def _validate_datasets(datasets: Any, hyperscaler: Optional[str], errors: List[s
             if not isinstance(fobj, Mapping):
                 errors.append(f"{fprefix}: expected object")
                 continue
-            _check_str(fobj.get("path"), f"{fprefix}.path", errors, non_empty=True)
+            _check_dataset_file_path(fobj.get("path"), ds.get("name"), f"{fprefix}.path", errors)
             _check_month(fobj.get("period"), f"{fprefix}.period", errors)
             fbytes = fobj.get("bytes")
             if not _is_non_bool_int(fbytes) or fbytes < 0:

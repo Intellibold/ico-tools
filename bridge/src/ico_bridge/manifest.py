@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -53,6 +53,32 @@ def _stream_sha256(path: Path) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _validate_dataset_file_path(
+    rel_path_raw: Any,
+    dataset_name: Any,
+    context_label: str,
+) -> str:
+    """Validate that files[].path is relative, has no '..' segments, and starts with datasets/<name>/."""
+    if not isinstance(rel_path_raw, str) or not rel_path_raw.strip():
+        raise ManifestValidationError(f"{context_label}.path must be a non-empty string.")
+    if "\\" in rel_path_raw or PurePosixPath(rel_path_raw).is_absolute() or Path(rel_path_raw).is_absolute():
+        raise ManifestValidationError(
+            f"{context_label}.path must be a relative POSIX path: {rel_path_raw!r}"
+        )
+    if ".." in rel_path_raw.split("/"):
+        raise ManifestValidationError(
+            f"{context_label}.path must not contain '..' path segments (path traversal rejected): {rel_path_raw!r}"
+        )
+    if isinstance(dataset_name, str) and dataset_name.strip():
+        expected_prefix = f"datasets/{dataset_name}/"
+        if not rel_path_raw.startswith(expected_prefix) or not rel_path_raw[len(expected_prefix) :].strip("/"):
+            raise ManifestValidationError(
+                f"{context_label}.path must start with {expected_prefix!r} and name a file within it: "
+                f"{rel_path_raw!r}"
+            )
+    return rel_path_raw
 
 
 def load_manifest(manifest_path: Path) -> Dict[str, Any]:
@@ -151,6 +177,11 @@ def validate_manifest_and_gates(
                 raise ManifestValidationError(
                     f"datasets[{idx}].files[{f_idx}] must be an object."
                 )
+            _validate_dataset_file_path(
+                f_entry.get("path"),
+                ds.get("name"),
+                f"datasets[{idx}].files[{f_idx}]",
+            )
             period = f_entry.get("period")
             if not isinstance(period, str) or not _YYYY_MM_RE.match(period):
                 raise ManifestValidationError(
@@ -196,16 +227,12 @@ def resolve_and_verify_datasets(
                 raise ManifestValidationError(
                     f"Dataset {ds.get('name')!r} files[{f_idx}] must be an object."
                 )
-            rel_path_raw = f_entry.get("path")
-            if not isinstance(rel_path_raw, str) or not rel_path_raw.strip():
-                raise ManifestValidationError(
-                    f"Dataset {ds.get('name')!r} files[{f_idx}].path must be a non-empty string."
-                )
+            rel_path_raw = _validate_dataset_file_path(
+                f_entry.get("path"),
+                ds.get("name"),
+                f"Dataset {ds.get('name')!r} files[{f_idx}]",
+            )
             rel_candidate = Path(rel_path_raw)
-            if rel_candidate.is_absolute():
-                raise ManifestValidationError(
-                    f"Manifest file path must be relative to manifest directory: {rel_path_raw!r}"
-                )
             abs_path = (resolved_manifest_dir / rel_candidate).resolve()
             if not abs_path.is_relative_to(resolved_manifest_dir):
                 raise ManifestValidationError(

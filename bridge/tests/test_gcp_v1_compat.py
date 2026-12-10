@@ -142,6 +142,76 @@ GCP_SIDECAR_COLUMNS = [
 ]
 
 
+def _load_legacy_v1_0_0_header_fixture() -> List[str]:
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "gcp_v1_usage_header.txt"
+    data_lines = [
+        line.strip()
+        for line in fixture_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert len(data_lines) == 1, f"Expected single CSV header line in {fixture_path}"
+    return next(csv.reader([data_lines[0]]))
+
+
+def test_gcp_default_v1_csv_header_matches_legacy_v1_0_0_fixture(tmp_path: Path) -> None:
+    """Default GCP v1 CSV header must match the exact legacy header extracted from v1.0.0."""
+    expected_header = _load_legacy_v1_0_0_header_fixture()
+    run_dir = tmp_path / "run_gcp_header"
+    out_dir = tmp_path / "out_gcp_header"
+    rel = "datasets/usage_billing/2025-03/part-000.parquet"
+    size = write_parquet_from_sql(
+        run_dir / rel,
+        """
+        SELECT
+            {'month': '202503', 'publisher_type': 'GOOGLE'} AS invoice,
+            '000000-000000-000000' AS billing_account_id,
+            {'id': '6F81-5844-456A', 'description': 'Compute Engine'} AS service,
+            {'id': '0000-0000-0001', 'description': 'N2 Instance Core'} AS sku,
+            {'id': 'example-project-1', 'name': 'Example Project', 'number': '123456789012',
+             'labels': [{'key': 'env', 'value': 'prod'}]} AS project,
+            TIMESTAMP '2025-03-01 00:00:00' AS usage_start_time,
+            TIMESTAMP '2025-03-01 01:00:00' AS usage_end_time,
+            'BRL' AS currency,
+            5.0::DOUBLE AS currency_conversion_rate,
+            'regular' AS cost_type,
+            {'amount': 1.0, 'unit': 'seconds'} AS usage,
+            10.0::DOUBLE AS cost,
+            CAST('10.000000000' AS DECIMAL(38,9)) AS cost_exact,
+            []::STRUCT(id VARCHAR, name VARCHAR, full_name VARCHAR, type VARCHAR, amount DOUBLE)[] AS credits,
+            CAST('0.000000000' AS DECIMAL(38,9)) AS total_credits_exact,
+            CAST('10.000000000' AS DECIMAL(38,9)) AS net_cost_exact,
+            CAST('12.000000000' AS DECIMAL(38,9)) AS cost_at_list_exact
+        """,
+    )
+    manifest = make_gcp_manifest(
+        [_gcp_dataset_entry(rel, size)],
+        control_totals={
+            "per_month": [
+                {
+                    "invoice_month": "202503",
+                    "by_currency": [
+                        {
+                            "currency": "BRL",
+                            "gross_cost_exact": "10.000000000",
+                            "total_credits_exact": "0.000000000",
+                            "net_cost_exact": "10.000000000",
+                            "cost_at_list_exact": "12.000000000",
+                        }
+                    ],
+                }
+            ]
+        },
+    )
+    manifest_path = write_manifest(run_dir, manifest)
+
+    result = run_bridge(manifest_path, out_dir)
+    csv_path = next(a.path for a in result.outputs if a.path.name == "gcp_usage_v1_compat.csv")
+    with csv_path.open("r", encoding="utf-8", newline="") as fh:
+        actual_header = next(csv.reader(fh))
+
+    assert actual_header == expected_header
+
+
 def test_gcp_invoice_month_filtering_exact_decimals_and_brl_gating(tmp_path: Path) -> None:
     """GCP bridge filters by invoice.month (keeping Pacific-cutoff rows), uses DECIMAL(38,9) *_exact,
     gates cost_brl strictly to currency='BRL', and warns loudly on non-BRL currencies."""

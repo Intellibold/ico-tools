@@ -209,7 +209,7 @@ def test_handler_registry_extension_point_for_gcp_and_aws(tmp_path: Path) -> Non
 
     run_dir = tmp_path / "run_gcp"
     out_dir = tmp_path / "out_gcp"
-    rel = "datasets/billing/2025-03/part-000.parquet"
+    rel = "datasets/billing_detailed/2025-03/part-000.parquet"
     size = write_parquet_from_sql(run_dir / rel, "SELECT '202503' AS invoice_month, 10.0 AS cost_exact")
     gcp_manifest = make_azure_manifest(
         [

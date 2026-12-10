@@ -273,6 +273,26 @@ class ManifestV2ValidatorTest(unittest.TestCase):
                 f"Expected files[0].period validation error for {bad_period!r}, got {errors}",
             )
 
+    def test_rejects_absolute_traversal_and_non_dataset_prefixed_file_paths(self) -> None:
+        bad_paths = (
+            "/datasets/usage_actual/2024-01/part-0000.parquet",
+            "../outside.parquet",
+            "datasets/usage_actual/../other/part-0000.parquet",
+            "prefix/run-1/datasets/usage_actual/2024-01/part-0000.parquet",
+            "datasets/wrong_dataset/2024-01/part-0000.parquet",
+            "datasets/usage_actual/",
+            "datasets\\usage_actual\\2024-01\\part-0000.parquet",
+        )
+        for bad_path in bad_paths:
+            with self.subTest(path=bad_path):
+                manifest = copy.deepcopy(_sample_valid_manifest())
+                manifest["datasets"][0]["files"][0]["path"] = bad_path
+                errors = validate_manifest_v2(manifest)
+                self.assertTrue(
+                    any("files[0].path" in e for e in errors),
+                    f"Expected files[0].path validation error for {bad_path!r}, got {errors}",
+                )
+
 
 class PrivacyLintTest(unittest.TestCase):
     def test_allows_synthetic_placeholders(self) -> None:

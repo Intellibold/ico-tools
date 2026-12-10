@@ -295,3 +295,29 @@ def test_null_or_ill_formed_file_period_is_rejected(tmp_path: Path, bad_period: 
         run_bridge(manifest_path, out_dir)
     assert exc_info.value.exit_code == 2
     assert "period" in str(exc_info.value).lower()
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/datasets/usage_actual/2025-03/part-000.parquet",
+        "../outside.parquet",
+        "datasets/usage_actual/../other/part-000.parquet",
+        "prefix/run-1/datasets/usage_actual/2025-03/part-000.parquet",
+        "datasets/wrong_dataset/2025-03/part-000.parquet",
+        "datasets/usage_actual/",
+        "datasets\\usage_actual\\2025-03\\part-000.parquet",
+    ],
+)
+def test_file_path_must_be_relative_no_traversal_and_under_datasets_prefix(
+    tmp_path: Path, bad_path: str
+) -> None:
+    run_dir = tmp_path / "run"
+    out_dir = tmp_path / "out"
+    manifest = make_azure_manifest([_dataset_entry(bad_path, 128)])
+    manifest_path = write_manifest(run_dir, manifest)
+
+    with pytest.raises(ManifestValidationError) as exc_info:
+        run_bridge(manifest_path, out_dir)
+    assert exc_info.value.exit_code == 2
+    assert "path" in str(exc_info.value).lower()

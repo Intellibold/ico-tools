@@ -339,7 +339,7 @@ def test_aws_manual_discount_compat_warning_and_ce_directional_isolation(tmp_pat
     run_dir = tmp_path / "run_aws_ce"
     out_dir = tmp_path / "out_aws_ce"
 
-    ce_rel = "datasets/ce_monthly/ce_monthly.jsonl"
+    ce_rel = "datasets/ce_monthly_fallback/ce_monthly.jsonl"
     ce_path = run_dir / ce_rel
     ce_path.parent.mkdir(parents=True, exist_ok=True)
     ce_path.write_text('{"period":"2025-03","service":"AmazonEC2","unblended_cost":"9999.00"}\n', encoding="utf-8")

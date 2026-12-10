@@ -1,3 +1,11 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+
+Copyright 2026 Intellibold. All rights reserved.
+
+Licensed under the Apache License, Version 2.0. See LICENSE in the project root for license information.
+-->
+
 # Third-Party Notices
 
 This repository may use or reference third-party software, SDKs, command-line tools, documentation samples, or cloud provider APIs.

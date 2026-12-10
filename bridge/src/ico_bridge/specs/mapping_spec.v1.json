@@ -523,11 +523,20 @@
             "gcp.billing.detailed.v2",
             "gcp.billing.standard.v2"
           ]
+        },
+        "usage_v1_exact_sidecar": {
+          "filename": "gcp_usage_v1_exact_sidecar.csv",
+          "billing_basis": "actual",
+          "target_schema": "gcp_v1_exact_sidecar",
+          "profiles": [
+            "gcp.billing.detailed.v2",
+            "gcp.billing.standard.v2"
+          ]
         }
       },
       "target_schemas": {
         "gcp_v1_compat": {
-          "column_count": 37,
+          "column_count": 31,
           "columns": [
             "sku_id",
             "billing_account_id",
@@ -559,7 +568,13 @@
             "credit_type",
             "credit_id",
             "credit_name",
-            "credit_full_name",
+            "credit_full_name"
+          ]
+        },
+        "gcp_v1_exact_sidecar": {
+          "column_count": 7,
+          "columns": [
+            "row_index",
             "invoice_month",
             "cost_exact",
             "total_credits_exact",

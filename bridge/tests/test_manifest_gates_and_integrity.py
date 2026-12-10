@@ -277,3 +277,21 @@ def test_path_traversal_in_manifest_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(ManifestValidationError) as exc_info:
         run_bridge(manifest_path, out_dir)
     assert exc_info.value.exit_code == 2
+
+
+@pytest.mark.parametrize("bad_period", [None, "", "unbilled", "2025-13", "202503"])
+def test_null_or_ill_formed_file_period_is_rejected(tmp_path: Path, bad_period: object) -> None:
+    run_dir = tmp_path / "run"
+    out_dir = tmp_path / "out"
+    rel = "datasets/usage_actual/2025-03/part-000.parquet"
+    size = write_parquet_from_sql(run_dir / rel, _minimal_azure_parquet_sql())
+
+    ds = _dataset_entry(rel, size)
+    ds["files"][0]["period"] = bad_period
+    manifest = make_azure_manifest([ds])
+    manifest_path = write_manifest(run_dir, manifest)
+
+    with pytest.raises(ManifestValidationError) as exc_info:
+        run_bridge(manifest_path, out_dir)
+    assert exc_info.value.exit_code == 2
+    assert "period" in str(exc_info.value).lower()

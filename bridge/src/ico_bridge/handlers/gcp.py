@@ -288,11 +288,19 @@ class GcpBridgeHandler:
         expected_columns: List[str] = list(schema_cfg["columns"])
         expected_col_count = int(schema_cfg["column_count"])
         out_path = ctx.output_dir / str(out_cfg["filename"])
+
+        sidecar_cfg = outputs_spec["usage_v1_exact_sidecar"]
+        sidecar_schema_cfg = spec["target_schemas"][str(sidecar_cfg["target_schema"])]
+        sidecar_columns: List[str] = list(sidecar_schema_cfg["columns"])
+        sidecar_col_count = int(sidecar_schema_cfg["column_count"])
+        sidecar_path = ctx.output_dir / str(sidecar_cfg["filename"])
+
         non_empty_ds = [ds for ds in matching_ds if ds.files]
         profiles_used = tuple(sorted({ds.schema_profile for ds in matching_ds}))
 
         if not non_empty_ds:
             out_path.write_text(",".join(expected_columns) + "\n", encoding="utf-8")
+            sidecar_path.write_text(",".join(sidecar_columns) + "\n", encoding="utf-8")
             for ds in matching_ds:
                 dataset_actions[ds.name] = f"emitted:{out_path.name}"
             outputs.append(
@@ -303,6 +311,17 @@ class GcpBridgeHandler:
                     schema_profiles=profiles_used,
                     row_count=0,
                     column_count=expected_col_count,
+                    total_cost="0.000000000",
+                )
+            )
+            outputs.append(
+                OutputArtifact(
+                    role="usage_v1_exact_sidecar",
+                    path=sidecar_path,
+                    billing_basis=str(sidecar_cfg["billing_basis"]),
+                    schema_profiles=profiles_used,
+                    row_count=0,
+                    column_count=sidecar_col_count,
                     total_cost="0.000000000",
                 )
             )
@@ -401,8 +420,9 @@ class GcpBridgeHandler:
             f"THEN CAST({cost_exact_expr} / {conv_rate_expr} AS DECIMAL(38,9)) ELSE NULL END"
         )
 
-        select_sql = f"""
+        staged_select_sql = f"""
 SELECT
+    row_number() OVER () AS row_index,
     {_struct_or_flat(col_map, 'sku', 'id', ('sku_id',))} AS sku_id,
     {_flat_col(col_map, ('billing_account_id',))} AS billing_account_id,
     {_struct_or_flat(col_map, 'project', 'name', ('project_name',))} AS project_name,
@@ -643,14 +663,26 @@ WHERE {where_sql}
                 )
             )
 
-        # 4. Stream v1-compatible CSV to disk.
+        # 4. Stream drop-in legacy v1 CSV (31 exact columns) + row-aligned exact sidecar CSV.
+        v1_cols_sql = ", ".join(_quote_ident(col) for col in expected_columns)
+        sidecar_cols_sql = ", ".join(_quote_ident(col) for col in sidecar_columns)
         escaped_out = _quote_str(str(out_path))
+        escaped_sidecar = _quote_str(str(sidecar_path))
         try:
-            ctx.con.execute(
-                f"COPY ({select_sql}) TO {escaped_out} (HEADER, FORMAT CSV, NULL '')"
-            )
+            ctx.con.execute(f"CREATE OR REPLACE TEMP TABLE _gcp_v1_staged AS {staged_select_sql}")
+            try:
+                ctx.con.execute(
+                    f"COPY (SELECT {v1_cols_sql} FROM _gcp_v1_staged ORDER BY row_index) "
+                    f"TO {escaped_out} (HEADER, FORMAT CSV, NULL '')"
+                )
+                ctx.con.execute(
+                    f"COPY (SELECT {sidecar_cols_sql} FROM _gcp_v1_staged ORDER BY row_index) "
+                    f"TO {escaped_sidecar} (HEADER, FORMAT CSV, NULL '')"
+                )
+            finally:
+                ctx.con.execute("DROP TABLE IF EXISTS _gcp_v1_staged")
         except duckdb.Error as exc:
-            raise BridgeIntegrityError(f"DuckDB failed writing GCP v1 CSV: {exc}") from exc
+            raise BridgeIntegrityError(f"DuckDB failed writing GCP v1 CSV and exact sidecar: {exc}") from exc
 
         tie_out_checks.append(
             TieOutCheck(
@@ -682,6 +714,17 @@ WHERE {where_sql}
                 schema_profiles=profiles_used,
                 row_count=emitted_rows,
                 column_count=expected_col_count,
+                total_cost=_format_decimal_9(total_net_dec),
+            )
+        )
+        outputs.append(
+            OutputArtifact(
+                role="usage_v1_exact_sidecar",
+                path=sidecar_path,
+                billing_basis=str(sidecar_cfg["billing_basis"]),
+                schema_profiles=profiles_used,
+                row_count=emitted_rows,
+                column_count=sidecar_col_count,
                 total_cost=_format_decimal_9(total_net_dec),
             )
         )

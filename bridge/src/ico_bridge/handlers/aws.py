@@ -471,6 +471,15 @@ class AwsBridgeHandler:
                     COALESCE(
                         SUM(CASE WHEN {q_type} IN ('SavingsPlanCoveredUsage', 'SavingsPlanNegation') THEN {q_unblended} ELSE CAST(0 AS DECIMAL(38,9)) END),
                         CAST(0 AS DECIMAL(38,9))
+                    ),
+                    COUNT(*) FILTER (WHERE {q_type} IN ({disc_list_sql})),
+                    COALESCE(
+                        SUM(CASE WHEN {q_type} IN ({disc_list_sql}) THEN COALESCE({q_net}, CAST(0 AS DECIMAL(38,9))) ELSE CAST(0 AS DECIMAL(38,9)) END),
+                        CAST(0 AS DECIMAL(38,9))
+                    ),
+                    COALESCE(
+                        SUM(CASE WHEN {q_type} = 'DiscountedUsage' THEN {q_unblended} ELSE CAST(0 AS DECIMAL(38,9)) END),
+                        CAST(0 AS DECIMAL(38,9))
                     )
                 FROM {relation_sql}
                 """
@@ -483,19 +492,56 @@ class AwsBridgeHandler:
         net_excl_disc = _to_decimal(dc_row[2] if dc_row else None)
         cash_commit_fees = _to_decimal(dc_row[3] if dc_row else None)
         sp_negation_net = _to_decimal(dc_row[4] if dc_row else None)
+        standalone_disc_count = int(dc_row[5]) if dc_row and dc_row[5] is not None else 0
+        standalone_disc_net_total = _to_decimal(dc_row[6] if dc_row else None)
+        discounted_usage_unblended = _to_decimal(dc_row[7] if dc_row else None)
+
+        base_abs_tol = abs_tol_by_cur.get("DEFAULT", Decimal("0.05"))
+        unblended_violations: List[str] = []
+        if net_col is not None:
+            if standalone_disc_count > 0:
+                if abs(standalone_disc_net_total) > base_abs_tol:
+                    unblended_violations.append(
+                        f"standalone discount row(s) carry non-zero line_item_net_unblended_cost "
+                        f"({_format_decimal_9(standalone_disc_net_total)}), which double-counts discounts "
+                        f"against net usage rows"
+                    )
+                unblended_vs_net_delta = abs(cash_unblended - net_excl_disc)
+                unblended_rel_thresh = abs(cash_unblended) * rel_tol
+                if unblended_vs_net_delta > base_abs_tol and (
+                    cash_unblended == _ZERO or unblended_vs_net_delta > unblended_rel_thresh
+                ):
+                    unblended_violations.append(
+                        f"cash line_item_unblended_cost ({_format_decimal_9(cash_unblended)}) does not "
+                        f"reconcile with line_item_net_unblended_cost excluding standalone discounts "
+                        f"({_format_decimal_9(net_excl_disc)}, delta={_format_decimal_9(cash_unblended - net_excl_disc)})"
+                    )
+            elif cash_unblended >= _ZERO and net_excl_disc > cash_unblended + base_abs_tol:
+                unblended_violations.append(
+                    f"line_item_net_unblended_cost ({_format_decimal_9(net_excl_disc)}) exceeds gross "
+                    f"line_item_unblended_cost ({_format_decimal_9(cash_unblended)})"
+                )
+
+        if unblended_violations:
+            raise ReconciliationError(
+                "AWS anti-double-counting check (unblended vs net_unblended) failed: "
+                + "; ".join(unblended_violations)
+            )
 
         tie_out_checks.append(
             TieOutCheck(
                 name="aws_anti_double_count_unblended_vs_net",
                 status="pass",
                 message=(
-                    f"Kept line_item_unblended_cost ({_format_decimal_9(cash_unblended)}) separate "
-                    f"from line_item_net_unblended_cost excl. standalone discounts "
+                    f"Verified line_item_unblended_cost ({_format_decimal_9(cash_unblended)}) vs "
+                    f"line_item_net_unblended_cost excl. standalone discounts "
                     f"({_format_decimal_9(net_excl_disc)})."
                 ),
                 details={
                     "cash_unblended_total": _format_decimal_9(cash_unblended),
                     "standalone_discount_unblended_total": _format_decimal_9(standalone_disc_total),
+                    "standalone_discount_net_total": _format_decimal_9(standalone_disc_net_total),
+                    "standalone_discount_row_count": standalone_disc_count,
                     "net_unblended_excl_standalone_discounts": _format_decimal_9(net_excl_disc),
                     "has_net_unblended_column": net_col is not None,
                 },
@@ -522,18 +568,39 @@ class AwsBridgeHandler:
             raise BridgeIntegrityError(f"DuckDB failed AWS amortized commitment check: {exc}") from exc
 
         amort_covered_total = _to_decimal(amort_row[0] if amort_row else None)
+        commit_violations: List[str] = []
+        if abs(sp_negation_net) > base_abs_tol:
+            commit_violations.append(
+                f"SavingsPlanCoveredUsage + SavingsPlanNegation unblended net is "
+                f"{_format_decimal_9(sp_negation_net)} (expected 0 within tolerance {base_abs_tol}); "
+                f"missing or unbalanced SavingsPlanNegation double-counts Savings Plans alongside SavingsPlanRecurringFee"
+            )
+        if abs(discounted_usage_unblended) > base_abs_tol:
+            commit_violations.append(
+                f"DiscountedUsage rows carry non-zero line_item_unblended_cost "
+                f"({_format_decimal_9(discounted_usage_unblended)}); Reserved Instance covered usage must be 0 "
+                f"in cash unblended basis to avoid double-counting alongside RIFee"
+            )
+
+        if commit_violations:
+            raise ReconciliationError(
+                "AWS anti-double-counting check (commitments) failed: " + "; ".join(commit_violations)
+            )
+
         tie_out_checks.append(
             TieOutCheck(
                 name="aws_anti_double_count_commitments",
                 status="pass",
                 message=(
-                    f"Isolated cash commitment fees ({_format_decimal_9(cash_commit_fees)}) from "
-                    f"amortized covered usage ({_format_decimal_9(amort_covered_total)})."
+                    f"Verified cash commitment fees ({_format_decimal_9(cash_commit_fees)}) isolated from "
+                    f"amortized covered usage ({_format_decimal_9(amort_covered_total)}) with zero SP negation "
+                    f"and DiscountedUsage cash drift."
                 ),
                 details={
                     "cash_commitment_fees_total": _format_decimal_9(cash_commit_fees),
                     "amortized_covered_usage_total": _format_decimal_9(amort_covered_total),
                     "sp_negation_net_check": _format_decimal_9(sp_negation_net),
+                    "discounted_usage_unblended_check": _format_decimal_9(discounted_usage_unblended),
                 },
             )
         )

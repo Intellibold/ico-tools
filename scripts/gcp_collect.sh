@@ -1333,7 +1333,7 @@ def _validate_byo_gcs_dest(
     else:
         logger.log("  OK Soft Delete      : disabled (0s)")
 
-    # Uniform bucket-level access & public access prevention verification
+    # Uniform bucket-level access & public access prevention enforcement (hard fail)
     iam_cfg = bmeta.get("iamConfiguration") or {}
     ubla = bmeta.get("uniform_bucket_level_access")
     if ubla is None:
@@ -1342,17 +1342,26 @@ def _validate_byo_gcs_dest(
     if pap is None:
         pap = iam_cfg.get("publicAccessPrevention")
 
-    if ubla is False:
-        logger.log(
-            f"  WARN Bucket Security: uniform_bucket_level_access is disabled on gs://{parsed['bucket']}. "
-            f"Recommended: gcloud storage buckets update gs://{parsed['bucket']} --uniform-bucket-level-access"
+    ubla_ok = ubla is True
+    pap_ok = isinstance(pap, str) and pap.strip().lower() == "enforced"
+    if not ubla_ok or not pap_ok:
+        harden_flags: List[str] = []
+        sec_reasons: List[str] = []
+        if not ubla_ok:
+            harden_flags.append("--uniform-bucket-level-access")
+            sec_reasons.append(f"uniform_bucket_level_access={ubla!r} (must be true)")
+        if not pap_ok:
+            harden_flags.append("--pap")
+            sec_reasons.append(f"public_access_prevention={pap!r} (must be 'enforced')")
+        harden_cmd = f"gcloud storage buckets update gs://{parsed['bucket']} {' '.join(harden_flags)}"
+        sec_err = (
+            f"GCS bucket gs://{parsed['bucket']} failed mandatory security pre-flight "
+            f"({'; '.join(sec_reasons)}). Harden the bucket first:\n  {harden_cmd}"
         )
-    if pap is not None and str(pap).lower() != "enforced":
-        logger.log(
-            f"  WARN Bucket Security: public_access_prevention={pap!r} on gs://{parsed['bucket']}. "
-            f"Recommended: gcloud storage buckets update gs://{parsed['bucket']} --pap"
-        )
-    logger.log(f"  OK Bucket Security  : uniform_bucket_level_access={ubla}, public_access_prevention={pap}")
+        logger.log(f"  FAIL Bucket Security: {sec_err}")
+        errs.append(sec_err)
+    else:
+        logger.log(f"  OK Bucket Security  : uniform_bucket_level_access={ubla}, public_access_prevention={pap}")
 
     parsed["location"] = bucket_loc
     parsed["location_type"] = bmeta.get("location_type") or bmeta.get("locationType")
@@ -2243,6 +2252,12 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
     prereq_ok = len(prereq_errors) == 0
     currency_codes = probe["currencies"] or ([env_ctx["ba_currency"]] if env_ctx["ba_currency"] else [])
     recon_hints = _build_reconciliation_hints(usage_ds)
+    if probe["null_invoice_rows"] > 0:
+        recon_hints = dict(recon_hints)
+        recon_hints["notes"] = list(recon_hints["notes"]) + [
+            f"Pre-flight probe observed {probe['null_invoice_rows']} row(s) with NULL invoice.month "
+            "(unbilled/open-period usage); these rows are omitted from monthly invoice-aligned exports."
+        ]
 
     if opts["dry_run"]:
         dry_gaps: List[Dict[str, Any]] = []
@@ -2400,12 +2415,14 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
 
     def index_gcs_prefix(
         ds_prefix_uri: str,
-        period_label: Optional[str],
+        period_label: str,
         row_count_hint: Optional[int] = None,
-    ) -> Tuple[List[Dict[str, Any]], int]:
+    ) -> Tuple[List[Dict[str, Any]], int, Optional[str]]:
         objs, lerr = _gcs_list_objects(rt, ds_prefix_uri)
-        if lerr or not objs:
-            return [], 0
+        if lerr:
+            return [], 0, lerr
+        if not objs:
+            return [], 0, "GCS listing returned 0 exported objects"
         files: List[Dict[str, Any]] = []
         total_b = 0
         base = dest_run_uri.rstrip("/") + "/"
@@ -2434,7 +2451,7 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                     "checksum": checksum,
                 }
             )
-        return files, total_b
+        return files, total_b, None
 
     datasets: List[Dict[str, Any]] = []
     covered_usage_months: List[str] = []
@@ -2459,7 +2476,7 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
         info = probe["by_month"][ym]
         if effective_mode == "storage":
             part_prefix = f"{dest_run_uri}/datasets/{usage_ds}/period={ym}"
-            if ym in cp_usage and cp_usage[ym].get("status") == "completed":
+            if ym in cp_usage and cp_usage[ym].get("status") == "completed" and cp_usage[ym].get("files"):
                 rec = cp_usage[ym]
                 logger.log(
                     f"  SKIP {usage_ds} [{ym}]: already completed in checkpoint.json "
@@ -2485,7 +2502,14 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                 logger.log(f"  FAIL {usage_ds} [{ym}]: EXPORT DATA failed ({elapsed}s) — {(err or '')[:260]}")
                 failed_usage_months.append(ym)
                 continue
-            files, btot = index_gcs_prefix(part_prefix, ym, row_count_hint=info["row_count"])
+            files, btot, lerr = index_gcs_prefix(part_prefix, ym, row_count_hint=info["row_count"])
+            if lerr or not files:
+                logger.log(
+                    f"  FAIL {usage_ds} [{ym}]: GCS listing returned no files ({lerr or 'empty'}) "
+                    "— not checkpointed; retryable via --resume"
+                )
+                failed_usage_months.append(ym)
+                continue
             cp_usage[ym] = {"status": "completed", "rows": info["row_count"], "bytes": btot, "files": files}
             save_checkpoint()
             covered_usage_months.append(ym)
@@ -2523,28 +2547,6 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                 f"  OK {usage_ds} [{ym}]: {res['rows']:,} rows (parity verified) -> {rel_path} ({res['bytes']:,} bytes)"
             )
 
-    # Export un-invoiced rows (invoice.month IS NULL) if present
-    if probe["null_invoice_rows"] > 0 and effective_mode == "storage":
-        part_prefix = f"{dest_run_uri}/datasets/{usage_ds}/period=unbilled"
-        sel_sql = _build_usage_select_sql(env_ctx, opts["extra_tables"], "__NULL__", None, flat_csv=False)
-        exp_sql = (
-            f"EXPORT DATA OPTIONS(\n"
-            f"  uri = '{part_prefix}/part-*.parquet',\n"
-            f"  format = 'PARQUET',\n"
-            f"  compression = 'SNAPPY',\n"
-            f"  overwrite = true\n"
-            f") AS\n{sel_sql}"
-        )
-        ok, elapsed, _err = _bq_exec_export(rt, logger, env_ctx["project"], env_ctx["location"], exp_sql, f"{usage_ds} unbilled")
-        if ok:
-            files, btot = index_gcs_prefix(part_prefix, None, row_count_hint=probe["null_invoice_rows"])
-            usage_files.extend(files)
-            usage_bytes += btot
-            usage_rows += probe["null_invoice_rows"]
-            logger.log(
-                f"  OK {usage_ds} [unbilled]: {probe['null_invoice_rows']:,} rows -> {len(files)} shard(s) ({elapsed}s)"
-            )
-
     if probe["missing_months"]:
         coverage_gaps.append(
             {
@@ -2573,6 +2575,22 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                 ),
             }
         )
+        if not any(
+            lim.get("code") == "GCP_INCOMPLETE_MONTH_COVERAGE" and lim.get("dataset") == usage_ds
+            for lim in limitations
+        ):
+            limitations.append(
+                {
+                    "code": "GCP_INCOMPLETE_MONTH_COVERAGE",
+                    "severity": "warning",
+                    "dataset": usage_ds,
+                    "message": (
+                        f"Export or GCS file listing failed for {len(failed_usage_months)} month(s) "
+                        f"({', '.join(failed_usage_months)}). Re-run with --resume to retry."
+                    ),
+                    "doc_anchor": "gcp-incomplete-month-backfill",
+                }
+            )
 
     usage_status = (
         "complete"
@@ -2602,6 +2620,7 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
     cud_bytes = 0
     cud_rows = 0
     cud_covered: List[str] = []
+    failed_cud_months: List[str] = []
     cp_cud = checkpoint.setdefault("completed", {}).setdefault("cud_analysis", {})
     for ym in probe["covered_months"]:
         info = probe["by_month"][ym]
@@ -2609,7 +2628,7 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
             continue
         if effective_mode == "storage":
             part_prefix = f"{dest_run_uri}/datasets/cud_analysis/period={ym}"
-            if ym in cp_cud and cp_cud[ym].get("status") == "completed":
+            if ym in cp_cud and cp_cud[ym].get("status") == "completed" and cp_cud[ym].get("files"):
                 rec = cp_cud[ym]
                 cud_covered.append(ym)
                 cud_files.extend(rec["files"])
@@ -2629,7 +2648,14 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                 rt, logger, env_ctx["project"], env_ctx["location"], exp_sql, f"cud_analysis {ym}"
             )
             if ok:
-                files, btot = index_gcs_prefix(part_prefix, ym, row_count_hint=info["cud_candidate_rows"])
+                files, btot, lerr = index_gcs_prefix(part_prefix, ym, row_count_hint=info["cud_candidate_rows"])
+                if lerr or not files:
+                    logger.log(
+                        f"  FAIL cud_analysis [{ym}]: GCS listing returned no files ({lerr or 'empty'}) "
+                        "— not checkpointed; retryable via --resume"
+                    )
+                    failed_cud_months.append(ym)
+                    continue
                 cp_cud[ym] = {"status": "completed", "rows": info["cud_candidate_rows"], "bytes": btot, "files": files}
                 save_checkpoint()
                 cud_covered.append(ym)
@@ -2638,7 +2664,8 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                 cud_rows += info["cud_candidate_rows"]
                 logger.log(f"  OK cud_analysis [{ym}]: exported {len(files)} shard(s), {btot:,} bytes ({elapsed}s)")
             else:
-                logger.log(f"  WARN cud_analysis [{ym}]: export failed (non-fatal) — {(err or '')[:220]}")
+                logger.log(f"  FAIL cud_analysis [{ym}]: export failed — {(err or '')[:220]}")
+                failed_cud_months.append(ym)
         else:
             sel_sql = _build_cud_select_sql(env_ctx, opts["extra_tables"], info["invoice_month_6"], info, flat_csv=True)
             rel_path = f"datasets/cud_analysis/period={ym}/cud_analysis_{ym}.csv.gz"
@@ -2657,7 +2684,29 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                 )
                 cud_bytes += res["bytes"]
                 cud_rows += res["rows"]
+            else:
+                failed_cud_months.append(ym)
 
+    if failed_cud_months:
+        coverage_gaps.append(
+            {
+                "dataset": "cud_analysis",
+                "missing_months": failed_cud_months,
+                "reason_code": "EXPORT_JOB_FAILED",
+                "backfillable": True,
+                "remediation": (
+                    f"Re-run with --resume {dest_run_uri} to retry failed cud_analysis month(s)."
+                    if effective_mode == "storage"
+                    else "Re-run failed cud_analysis months."
+                ),
+            }
+        )
+
+    cud_status = (
+        ("partial" if cud_covered else "failed")
+        if failed_cud_months
+        else ("complete" if cud_covered else "no_data")
+    )
     datasets.append(
         {
             "name": "cud_analysis",
@@ -2667,7 +2716,7 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
             "schema_profile": SCHEMA_PROFILE_CUD_ANALYSIS,
             "format": "parquet" if effective_mode == "storage" else "csv",
             "compression": "snappy" if effective_mode == "storage" else "gzip",
-            "status": "complete" if cud_covered else "no_data",
+            "status": cud_status,
             "window_covered": _window_covered_obj(cud_covered),
             "row_count": cud_rows,
             "total_bytes": cud_bytes,
@@ -2713,7 +2762,13 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                 f") AS\nSELECT * FROM `{cs_fqn}`"
             )
             ok, _elapsed, _err = _bq_exec_export(rt, logger, env_ctx["project"], cs["location"], exp_sql, "cud_subscriptions")
-            files, btot = index_gcs_prefix(part_prefix, None, row_count_hint=cs_rows) if ok else ([], 0)
+            if ok:
+                files, btot, lerr = index_gcs_prefix(part_prefix, window["current_ym"], row_count_hint=cs_rows)
+                ok = (lerr is None) and bool(files)
+                if not ok:
+                    files, btot = [], 0
+            else:
+                files, btot = [], 0
             datasets.append(
                 {
                     "name": "cud_subscriptions",
@@ -2761,7 +2816,7 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                     "files": [
                         {
                             "path": rel_path,
-                            "period": None,
+                            "period": window["current_ym"],
                             "bytes": res["bytes"],
                             "row_count": res["rows"],
                             "checksum": {"algorithm": "sha256", "value": res["sha256"]},
@@ -2793,6 +2848,7 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
         p_bytes = 0
         p_rows = 0
         p_covered: List[str] = []
+        failed_pricing_months: List[str] = []
         cp_pricing = checkpoint.setdefault("completed", {}).setdefault("pricing", {})
         if isinstance(p_months, list) and p_months and not p_err:
             targets = (
@@ -2805,7 +2861,7 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                 max_ts = tm["max_ts"]
                 if effective_mode == "storage":
                     part_prefix = f"{dest_run_uri}/datasets/pricing/period={ym_p}"
-                    if ym_p in cp_pricing and cp_pricing[ym_p].get("status") == "completed":
+                    if ym_p in cp_pricing and cp_pricing[ym_p].get("status") == "completed" and cp_pricing[ym_p].get("files"):
                         rec = cp_pricing[ym_p]
                         p_covered.append(ym_p)
                         p_files.extend(rec["files"])
@@ -2821,13 +2877,22 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                     )
                     ok, elapsed, _err = _bq_exec_export(rt, logger, env_ctx["project"], pe["location"], exp_sql, f"pricing {ym_p}")
                     if ok:
-                        files, btot = index_gcs_prefix(part_prefix, ym_p)
+                        files, btot, lerr = index_gcs_prefix(part_prefix, ym_p)
+                        if lerr or not files:
+                            logger.log(
+                                f"  FAIL pricing [{ym_p}]: GCS listing returned no files ({lerr or 'empty'}) "
+                                "— not checkpointed; retryable via --resume"
+                            )
+                            failed_pricing_months.append(ym_p)
+                            continue
                         cp_pricing[ym_p] = {"status": "completed", "bytes": btot, "files": files}
                         save_checkpoint()
                         p_covered.append(ym_p)
                         p_files.extend(files)
                         p_bytes += btot
                         logger.log(f"  OK pricing [{ym_p}]: exported {len(files)} shard(s), {btot:,} bytes ({elapsed}s)")
+                    else:
+                        failed_pricing_months.append(ym_p)
                 else:
                     rel_path = f"datasets/pricing/period={ym_p}/pricing_{ym_p}.csv.gz"
                     out_path = os.path.join(local_out_dir, rel_path)
@@ -2860,6 +2925,27 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                         )
                         p_bytes += res["bytes"]
                         p_rows += res["rows"]
+                    else:
+                        failed_pricing_months.append(ym_p)
+        if failed_pricing_months:
+            coverage_gaps.append(
+                {
+                    "dataset": "pricing",
+                    "missing_months": failed_pricing_months,
+                    "reason_code": "EXPORT_JOB_FAILED",
+                    "backfillable": True,
+                    "remediation": (
+                        f"Re-run with --resume {dest_run_uri} to retry failed pricing month(s)."
+                        if effective_mode == "storage"
+                        else "Re-run failed pricing months."
+                    ),
+                }
+            )
+        p_status = (
+            ("partial" if p_covered else "failed")
+            if failed_pricing_months
+            else ("complete" if p_covered else "no_data")
+        )
         datasets.append(
             {
                 "name": "pricing",
@@ -2869,7 +2955,7 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                 "schema_profile": SCHEMA_PROFILE_PRICING,
                 "format": "parquet" if effective_mode == "storage" else "csv",
                 "compression": "snappy" if effective_mode == "storage" else "gzip",
-                "status": "complete" if p_covered else "no_data",
+                "status": p_status,
                 "window_covered": _window_covered_obj(p_covered),
                 "row_count": p_rows if p_rows else None,
                 "total_bytes": p_bytes,
@@ -2964,7 +3050,7 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
                         "files": [
                             {
                                 "path": rel_path,
-                                "period": None,
+                                "period": window["current_ym"],
                                 "bytes": len(gz_bytes),
                                 "row_count": len(commits),
                                 "checksum": {"algorithm": "sha256", "value": sha},
@@ -2980,8 +3066,11 @@ def _run(argv: Sequence[str], rt: Any, logger: _RunLogger) -> int:
     # 5. Write unified manifest.json (schema_version 2.0), handoff.txt, backfill_checklist.txt, export.log
     logger.log("\n[5/5] Writing manifest.json (v2), handoff.txt, backfill_checklist.txt, and export.log...")
     completed_at = rt.utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
-    any_partial = bool(coverage_gaps) or bool(probe["incomplete_closed_months"]) or any(
-        d["status"] in ("partial", "failed") for d in datasets
+    any_partial = (
+        bool(coverage_gaps)
+        or bool(probe["incomplete_closed_months"])
+        or bool(env_ctx["is_channel_partner"])
+        or any(d["status"] in ("partial", "failed") for d in datasets)
     )
     overall_status = "partial" if any_partial else "complete"
     if not covered_usage_months:
